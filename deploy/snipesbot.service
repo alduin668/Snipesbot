@@ -5,9 +5,9 @@ After=network.target
 [Service]
 Type=simple
 User=slackbot
-WorkingDirectory=/opt/slackbot/snipesbot
-EnvironmentFile=/opt/slackbot/snipesbot/.env
-ExecStart=/opt/slackbot/venv/bin/python /opt/slackbot/snipesbot/app.py
+WorkingDirectory=/opt/snipesbot
+EnvironmentFile=/opt/snipesbot/.env
+ExecStart=/opt/snipesbot/venv/bin/python -m snipesbot bot
 Restart=on-failure
 RestartSec=5
 
