@@ -33,6 +33,11 @@ check('no overlapping bubbles', g.nodes.every((a, i) => g.nodes.every((b, j) => 
 const gap = (a, b) => dist(a, b) - a.r - b.r;   // edge-to-edge, since bubble size now depends on involvement
 check('heavily-sniped pair sits closer than a lightly-sniped pair', gap(by.A, by.B) < gap(by.A, by.C), `${gap(by.A, by.B)} vs ${gap(by.A, by.C)}`);
 
+const spreadOf = (sp) => { const gg = buildGraph(data); const ss = createSimulation(gg.nodes, gg.links, { spread: sp }); let t = 0; while (!ss.settled && t < 5000) { ss.tick(); t++; }
+  const cx = gg.nodes.reduce((a, n) => a + n.x, 0) / gg.nodes.length, cy = gg.nodes.reduce((a, n) => a + n.y, 0) / gg.nodes.length;
+  return Math.sqrt(gg.nodes.reduce((a, n) => a + (n.x - cx) ** 2 + (n.y - cy) ** 2, 0) / gg.nodes.length); };
+check('Spread setting opens the layout up', spreadOf(300) > spreadOf(60));
+
 const again = buildGraph(data); const sim2 = createSimulation(again.nodes, again.links);
 for (let i = 0; i < ticks; i++) sim2.tick();
 check('deterministic layout', again.nodes.every((n, i) => Math.abs(n.x - g.nodes[i].x) < 1e-9));

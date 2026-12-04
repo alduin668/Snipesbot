@@ -2,7 +2,7 @@
 // can be unit-tested in Node and always settles into the same picture.
 
 /** Bubble radius from total involvement (snipes made + times sniped). sqrt keeps a 100-snipe person from swallowing the page. */
-export const radiusFor = (total) => 5 + 3.2 * Math.sqrt(Math.max(0, total));
+export const radiusFor = (total) => 5 + 1.8 * Math.sqrt(Math.max(0, total));
 
 /** 0 = only ever sniped (blue) ... 1 = only ever sniping (orange). Nobody involved = 0.5. */
 export const roleRatio = (snipes, sniped) => (snipes + sniped > 0 ? snipes / (snipes + sniped) : 0.5);
@@ -80,10 +80,11 @@ export function buildGraph(data, { minLink = 1, showOrphans = true } = {}) {
  *   - bubbles can't overlap
  * Call tick() once per frame. It cools down on its own; reheat() wakes it up.
  */
-export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
-  const ALPHA_MIN = 0.004, ALPHA_DECAY = 0.985, VELOCITY_DECAY = 0.62;
-  let alpha = 1;
+export function createSimulation(nodes, links, { gravity = 0.03, spread = 180 } = {}) {
+  const ALPHA_MIN = 0.004, ALPHA_DECAY = 0.99, VELOCITY_DECAY = 0.62;
+    let alpha = 1;
   let g = gravity;
+  let repel = spread;              // how hard bubbles push each other apart (the "Spread" slider)
 
   // One spring per pair of people, weighted by snipes in both directions.
   const pairs = new Map();
@@ -95,9 +96,12 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
     pairs.set(key, p);
   }
   const springs = [...pairs.values()];
+  // Links worth keeping visible: bubbles that land on top of one get nudged off it.
+  const lanes = links.filter((l) => l.n >= 2);
 
   function tick() {
     const n = nodes.length;
+    const range = 160 + 2.2 * repel;
     // repulsion
     for (let i = 0; i < n; i++) {
       const a = nodes[i];
@@ -107,7 +111,8 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
         let d2 = dx * dx + dy * dy;
         if (d2 < 1) { dx = (i - j) * 0.5 || 0.5; dy = 0.5; d2 = dx * dx + dy * dy; }
         const d = Math.sqrt(d2);
-        const f = (alpha * 3400 * (1 + 0.03 * a.r * b.r)) / Math.max(d2, 600);
+        if (d > range) continue;                       // finite reach: far-off bubbles stop pushing, so gravity can hold them
+        const f = (alpha * repel * (1 + 0.012 * a.r * b.r) * (1 - d / range)) / Math.max(d, 30);
         const fx = (dx / d) * f, fy = (dy / d) * f;
         a.vx -= fx; a.vy -= fy;
         b.vx += fx; b.vy += fy;
@@ -117,14 +122,43 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
     for (const { a, b, w } of springs) {
       const dx = b.x - a.x, dy = b.y - a.y;
       const d = Math.sqrt(dx * dx + dy * dy) || 1;
-      const rest = a.r + b.r + 26 + 90 / (1 + Math.log2(1 + w));
-      const k = 0.14 * (0.45 + Math.min(w, 12) / 12);
+      const rest = a.r + b.r + 70 + 150 / (1 + Math.log2(1 + w));
+      const k = 0.03 + 0.12 * (Math.min(w, 12) / 12);
       const f = ((d - rest) / d) * k * alpha;
       a.vx += dx * f; a.vy += dy * f;
       b.vx -= dx * f; b.vy -= dy * f;
     }
+    // keep strong paths clear: push other bubbles off the line between two people
+    for (const l of lanes) {
+      const ax = l.source.x, ay = l.source.y, dx = l.target.x - ax, dy = l.target.y - ay;
+      const L2 = dx * dx + dy * dy;
+      if (L2 < 1) continue;
+      for (const c of nodes) {
+        if (c === l.source || c === l.target) continue;
+        const u = Math.max(0, Math.min(1, ((c.x - ax) * dx + (c.y - ay) * dy) / L2));
+        let ox = c.x - (ax + u * dx), oy = c.y - (ay + u * dy);
+        let od = Math.sqrt(ox * ox + oy * oy);
+        const clear = c.r + 14;
+        if (od >= clear) continue;
+        if (od < 0.01) { const L = Math.sqrt(L2); ox = -dy / L; oy = dx / L; od = 1; }   // dead centre: step sideways
+        const push = ((clear - od) / od) * 0.5 * alpha;
+        c.vx += ox * push; c.vy += oy * push;
+      }
+    }
     // gravity
-    for (const a of nodes) { a.vx -= a.x * g * alpha; a.vy -= a.y * g * alpha; }
+    let core = 0;                                      // how far the linked cluster reaches from the middle
+    for (const a of nodes) {
+      if (!a.neighbors.size) continue;
+      a.vx -= a.x * g * alpha; a.vy -= a.y * g * alpha;
+      core = Math.max(core, Math.hypot(a.x, a.y) + a.r);
+    }
+    const ring = core + 70;                            // people with no links settle on a halo around it
+    for (const a of nodes) {
+      if (a.neighbors.size) continue;
+      const d = Math.hypot(a.x, a.y) || 1;
+      const pull = ((ring - d) / d) * 0.12 * alpha;
+      a.vx += a.x * pull; a.vy += a.y * pull;
+    }
     // integrate
     for (const a of nodes) {
       if (a.fx != null) { a.x = a.fx; a.y = a.fy; a.vx = a.vy = 0; continue; }
@@ -137,7 +171,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
         const a = nodes[i], b = nodes[j];
         const dx = b.x - a.x, dy = b.y - a.y;
         const d = Math.sqrt(dx * dx + dy * dy) || 0.01;
-        const min = a.r + b.r + 12;
+        const min = a.r + b.r + 18;
         if (d >= min) continue;
         const push = ((min - d) / d) * 0.5;
         const aFixed = a.fx != null, bFixed = b.fx != null;
@@ -152,6 +186,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
     tick,
     reheat(to = 0.4) { alpha = Math.max(alpha, to); },
     setGravity(v) { g = v; },
+    setSpread(v) { repel = v; },
     get alpha() { return alpha; },
     get settled() { return alpha < ALPHA_MIN; },
   };

@@ -9,7 +9,7 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export function mount(panel) {
   let source = 'true', data = null, graph = { nodes: [], links: [], maxN: 1, maxTotal: 1 };
   let sim = createSimulation([], []);
-  let minLink = 1, showOrphans = true, gravity = 0.05;
+  let minLink = 1, showOrphans = true, gravity = 0.03, spread = 180;
   let view = { x: 0, y: 0, k: 1 }, userMoved = false;
   let hover = null, hoverEdge = null, selected = null, drag = null, pan = null;
   let raf = null, dirty = true, size = { w: 800, h: 500, dpr: 1 };
@@ -22,6 +22,7 @@ export function mount(panel) {
   const minOut = el('span', { text: '1' });
   const minSlider = el('input', { type: 'range', min: '1', max: '1', value: '1', step: '1' });
   const gravSlider = el('input', { type: 'range', min: '0', max: '100', value: String(gravity * 1000), step: '5' });
+  const spreadSlider = el('input', { type: 'range', min: '30', max: '400', value: String(spread), step: '10' });
   const orphanBox = el('input', { type: 'checkbox' });
   orphanBox.checked = true;
   const summary = el('div', { class: 'review-mode-label', style: 'margin-top:8px' });
@@ -30,6 +31,7 @@ export function mount(panel) {
       el('div', { class: 'matrix-subtabs' }, ...subtabs),
       el('label', { class: 'review-mode-label' }, 'Hide links under ', minOut, ' ', minSlider),
       el('label', { class: 'review-mode-label' }, 'Gravity ', gravSlider),
+      el('label', { class: 'review-mode-label' }, 'Spread ', spreadSlider),
       el('label', { class: 'review-mode-label' }, orphanBox, ' Show people with no links'),
       el('button', { type: 'button', class: 'btn', text: 'Fit', onclick: () => { fit(); userMoved = false; requestDraw(); } }),
       el('button', { type: 'button', class: 'btn', text: 'Re-shuffle', onclick: () => rebuild(true) }),
@@ -47,6 +49,7 @@ export function mount(panel) {
 
   minSlider.addEventListener('input', () => { minLink = Number(minSlider.value); minOut.textContent = String(minLink); rebuild(false); });
   gravSlider.addEventListener('input', () => { gravity = Number(gravSlider.value) / 1000; sim.setGravity(gravity); sim.reheat(0.3); requestDraw(); });
+  spreadSlider.addEventListener('input', () => { spread = Number(spreadSlider.value); sim.setSpread(spread); sim.reheat(0.5); userMoved = false; requestDraw(); });
   orphanBox.addEventListener('change', () => { showOrphans = orphanBox.checked; rebuild(false); });
 
   // ---------- geometry ----------
@@ -266,7 +269,7 @@ export function mount(panel) {
     const old = new Map(graph.nodes.map((n) => [n.id, n]));
     graph = buildGraph(data, { minLink, showOrphans });
     if (!shuffle) for (const n of graph.nodes) { const o = old.get(n.id); if (o) { n.x = o.x; n.y = o.y; } }
-    sim = createSimulation(graph.nodes, graph.links, { gravity });
+    sim = createSimulation(graph.nodes, graph.links, { gravity, spread });
     sim.reheat(shuffle ? 1 : 0.5);
     if (selected) selected = graph.nodes.find((n) => n.id === selected.id) || null;
     hover = null; hoverEdge = null;
