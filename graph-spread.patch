@@ -1,0 +1,160 @@
+diff --git a/snipesbot/web/static/js/graphLayout.js b/snipesbot/web/static/js/graphLayout.js
+index 1afa1e4..930f64b 100644
+--- a/snipesbot/web/static/js/graphLayout.js
++++ b/snipesbot/web/static/js/graphLayout.js
+@@ -2,7 +2,7 @@
+ // can be unit-tested in Node and always settles into the same picture.
+ 
+ /** Bubble radius from total involvement (snipes made + times sniped). sqrt keeps a 100-snipe person from swallowing the page. */
+-export const radiusFor = (total) => 5 + 3.2 * Math.sqrt(Math.max(0, total));
++export const radiusFor = (total) => 5 + 2.2 * Math.sqrt(Math.max(0, total));
+ 
+ /** 0 = only ever sniped (blue) ... 1 = only ever sniping (orange). Nobody involved = 0.5. */
+ export const roleRatio = (snipes, sniped) => (snipes + sniped > 0 ? snipes / (snipes + sniped) : 0.5);
+@@ -80,10 +80,11 @@ export function buildGraph(data, { minLink = 1, showOrphans = true } = {}) {
+  *   - bubbles can't overlap
+  * Call tick() once per frame. It cools down on its own; reheat() wakes it up.
+  */
+-export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
+-  const ALPHA_MIN = 0.004, ALPHA_DECAY = 0.985, VELOCITY_DECAY = 0.62;
+-  let alpha = 1;
++export function createSimulation(nodes, links, { gravity = 0.03, spread = 130 } = {}) {
++  const ALPHA_MIN = 0.004, ALPHA_DECAY = 0.99, VELOCITY_DECAY = 0.62;
++    let alpha = 1;
+   let g = gravity;
++  let repel = spread;              // how hard bubbles push each other apart (the "Spread" slider)
+ 
+   // One spring per pair of people, weighted by snipes in both directions.
+   const pairs = new Map();
+@@ -95,6 +96,8 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
+     pairs.set(key, p);
+   }
+   const springs = [...pairs.values()];
++  // Links worth keeping visible: bubbles that land on top of one get nudged off it.
++  const lanes = links.filter((l) => l.n >= 2);
+ 
+   function tick() {
+     const n = nodes.length;
+@@ -107,7 +110,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
+         let d2 = dx * dx + dy * dy;
+         if (d2 < 1) { dx = (i - j) * 0.5 || 0.5; dy = 0.5; d2 = dx * dx + dy * dy; }
+         const d = Math.sqrt(d2);
+-        const f = (alpha * 3400 * (1 + 0.03 * a.r * b.r)) / Math.max(d2, 600);
++        const f = (alpha * repel * (1 + 0.012 * a.r * b.r)) / Math.max(d, 30);
+         const fx = (dx / d) * f, fy = (dy / d) * f;
+         a.vx -= fx; a.vy -= fy;
+         b.vx += fx; b.vy += fy;
+@@ -117,14 +120,31 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
+     for (const { a, b, w } of springs) {
+       const dx = b.x - a.x, dy = b.y - a.y;
+       const d = Math.sqrt(dx * dx + dy * dy) || 1;
+-      const rest = a.r + b.r + 26 + 90 / (1 + Math.log2(1 + w));
+-      const k = 0.14 * (0.45 + Math.min(w, 12) / 12);
++      const rest = a.r + b.r + 70 + 150 / (1 + Math.log2(1 + w));
++      const k = 0.03 + 0.12 * (Math.min(w, 12) / 12);
+       const f = ((d - rest) / d) * k * alpha;
+       a.vx += dx * f; a.vy += dy * f;
+       b.vx -= dx * f; b.vy -= dy * f;
+     }
++    // keep strong paths clear: push other bubbles off the line between two people
++    for (const l of lanes) {
++      const ax = l.source.x, ay = l.source.y, dx = l.target.x - ax, dy = l.target.y - ay;
++      const L2 = dx * dx + dy * dy;
++      if (L2 < 1) continue;
++      for (const c of nodes) {
++        if (c === l.source || c === l.target) continue;
++        const u = Math.max(0, Math.min(1, ((c.x - ax) * dx + (c.y - ay) * dy) / L2));
++        let ox = c.x - (ax + u * dx), oy = c.y - (ay + u * dy);
++        let od = Math.sqrt(ox * ox + oy * oy);
++        const clear = c.r + 14;
++        if (od >= clear) continue;
++        if (od < 0.01) { const L = Math.sqrt(L2); ox = -dy / L; oy = dx / L; od = 1; }   // dead centre: step sideways
++        const push = ((clear - od) / od) * 0.5 * alpha;
++        c.vx += ox * push; c.vy += oy * push;
++      }
++    }
+     // gravity
+-    for (const a of nodes) { a.vx -= a.x * g * alpha; a.vy -= a.y * g * alpha; }
++    for (const a of nodes) { const gg = a.neighbors.size ? g : g * 4; a.vx -= a.x * gg * alpha; a.vy -= a.y * gg * alpha; }
+     // integrate
+     for (const a of nodes) {
+       if (a.fx != null) { a.x = a.fx; a.y = a.fy; a.vx = a.vy = 0; continue; }
+@@ -137,7 +157,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
+         const a = nodes[i], b = nodes[j];
+         const dx = b.x - a.x, dy = b.y - a.y;
+         const d = Math.sqrt(dx * dx + dy * dy) || 0.01;
+-        const min = a.r + b.r + 12;
++        const min = a.r + b.r + 18;
+         if (d >= min) continue;
+         const push = ((min - d) / d) * 0.5;
+         const aFixed = a.fx != null, bFixed = b.fx != null;
+@@ -152,6 +172,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
+     tick,
+     reheat(to = 0.4) { alpha = Math.max(alpha, to); },
+     setGravity(v) { g = v; },
++    setSpread(v) { repel = v; },
+     get alpha() { return alpha; },
+     get settled() { return alpha < ALPHA_MIN; },
+   };
+diff --git a/snipesbot/web/static/js/tabs/graph.js b/snipesbot/web/static/js/tabs/graph.js
+index 8cd3db4..631cd2c 100644
+--- a/snipesbot/web/static/js/tabs/graph.js
++++ b/snipesbot/web/static/js/tabs/graph.js
+@@ -9,7 +9,7 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+ export function mount(panel) {
+   let source = 'true', data = null, graph = { nodes: [], links: [], maxN: 1, maxTotal: 1 };
+   let sim = createSimulation([], []);
+-  let minLink = 1, showOrphans = true, gravity = 0.05;
++  let minLink = 1, showOrphans = true, gravity = 0.03, spread = 130;
+   let view = { x: 0, y: 0, k: 1 }, userMoved = false;
+   let hover = null, hoverEdge = null, selected = null, drag = null, pan = null;
+   let raf = null, dirty = true, size = { w: 800, h: 500, dpr: 1 };
+@@ -22,6 +22,7 @@ export function mount(panel) {
+   const minOut = el('span', { text: '1' });
+   const minSlider = el('input', { type: 'range', min: '1', max: '1', value: '1', step: '1' });
+   const gravSlider = el('input', { type: 'range', min: '0', max: '100', value: String(gravity * 1000), step: '5' });
++  const spreadSlider = el('input', { type: 'range', min: '30', max: '400', value: String(spread), step: '10' });
+   const orphanBox = el('input', { type: 'checkbox' });
+   orphanBox.checked = true;
+   const summary = el('div', { class: 'review-mode-label', style: 'margin-top:8px' });
+@@ -30,6 +31,7 @@ export function mount(panel) {
+       el('div', { class: 'matrix-subtabs' }, ...subtabs),
+       el('label', { class: 'review-mode-label' }, 'Hide links under ', minOut, ' ', minSlider),
+       el('label', { class: 'review-mode-label' }, 'Gravity ', gravSlider),
++      el('label', { class: 'review-mode-label' }, 'Spread ', spreadSlider),
+       el('label', { class: 'review-mode-label' }, orphanBox, ' Show people with no links'),
+       el('button', { type: 'button', class: 'btn', text: 'Fit', onclick: () => { fit(); userMoved = false; requestDraw(); } }),
+       el('button', { type: 'button', class: 'btn', text: 'Re-shuffle', onclick: () => rebuild(true) }),
+@@ -47,6 +49,7 @@ export function mount(panel) {
+ 
+   minSlider.addEventListener('input', () => { minLink = Number(minSlider.value); minOut.textContent = String(minLink); rebuild(false); });
+   gravSlider.addEventListener('input', () => { gravity = Number(gravSlider.value) / 1000; sim.setGravity(gravity); sim.reheat(0.3); requestDraw(); });
++  spreadSlider.addEventListener('input', () => { spread = Number(spreadSlider.value); sim.setSpread(spread); sim.reheat(0.5); userMoved = false; requestDraw(); });
+   orphanBox.addEventListener('change', () => { showOrphans = orphanBox.checked; rebuild(false); });
+ 
+   // ---------- geometry ----------
+@@ -266,7 +269,7 @@ export function mount(panel) {
+     const old = new Map(graph.nodes.map((n) => [n.id, n]));
+     graph = buildGraph(data, { minLink, showOrphans });
+     if (!shuffle) for (const n of graph.nodes) { const o = old.get(n.id); if (o) { n.x = o.x; n.y = o.y; } }
+-    sim = createSimulation(graph.nodes, graph.links, { gravity });
++    sim = createSimulation(graph.nodes, graph.links, { gravity, spread });
+     sim.reheat(shuffle ? 1 : 0.5);
+     if (selected) selected = graph.nodes.find((n) => n.id === selected.id) || null;
+     hover = null; hoverEdge = null;
+diff --git a/tests/frontend/graphLayout.test.mjs b/tests/frontend/graphLayout.test.mjs
+index 5e1a4ca..9c39dc3 100644
+--- a/tests/frontend/graphLayout.test.mjs
++++ b/tests/frontend/graphLayout.test.mjs
+@@ -33,6 +33,11 @@ check('no overlapping bubbles', g.nodes.every((a, i) => g.nodes.every((b, j) =>
+ const gap = (a, b) => dist(a, b) - a.r - b.r;   // edge-to-edge, since bubble size now depends on involvement
+ check('heavily-sniped pair sits closer than a lightly-sniped pair', gap(by.A, by.B) < gap(by.A, by.C), `${gap(by.A, by.B)} vs ${gap(by.A, by.C)}`);
+ 
++const spreadOf = (sp) => { const gg = buildGraph(data); const ss = createSimulation(gg.nodes, gg.links, { spread: sp }); let t = 0; while (!ss.settled && t < 5000) { ss.tick(); t++; }
++  const cx = gg.nodes.reduce((a, n) => a + n.x, 0) / gg.nodes.length, cy = gg.nodes.reduce((a, n) => a + n.y, 0) / gg.nodes.length;
++  return Math.sqrt(gg.nodes.reduce((a, n) => a + (n.x - cx) ** 2 + (n.y - cy) ** 2, 0) / gg.nodes.length); };
++check('Spread setting opens the layout up', spreadOf(300) > spreadOf(60));
++
+ const again = buildGraph(data); const sim2 = createSimulation(again.nodes, again.links);
+ for (let i = 0; i < ticks; i++) sim2.tick();
+ check('deterministic layout', again.nodes.every((n, i) => Math.abs(n.x - g.nodes[i].x) < 1e-9));
