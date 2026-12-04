@@ -1,13 +1,13 @@
 import { api } from '../api.js';
 import { el, empty, render } from '../dom.js';
-import { buildGraph, createSimulation } from '../graphLayout.js';
+import { buildGraph, createSimulation, nodeColor } from '../graphLayout.js';
 
 const SOURCES = [['true', 'True'], ['coded', 'Coded']];
-const NODE = '#8b7cf6', NODE_HI = '#c4b5fd', EDGE = [167, 139, 250], EDGE_HI = [221, 214, 254];
+const LABELS_ALWAYS = 12;   // this many busiest people keep their name visible at any zoom
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 export function mount(panel) {
-  let source = 'true', data = null, graph = { nodes: [], links: [], maxN: 1 };
+  let source = 'true', data = null, graph = { nodes: [], links: [], maxN: 1, maxTotal: 1 };
   let sim = createSimulation([], []);
   let minLink = 1, showOrphans = true, gravity = 0.05;
   let view = { x: 0, y: 0, k: 1 }, userMoved = false;
@@ -39,7 +39,7 @@ export function mount(panel) {
   // ---------- stage ----------
   const canvas = el('canvas', { class: 'graph-canvas', role: 'img', 'aria-label': 'Network of who sniped whom' });
   const tip = el('div', { class: 'graph-tip', hidden: '' });
-  const legend = el('div', { class: 'graph-legend', text: 'Bigger bubble = more snipes made · brighter, thicker line = more snipes of that person · arrow points at the victim · drag, scroll to zoom, click a bubble to isolate it' });
+  const legend = el('div', { class: 'graph-legend', text: 'Bigger, brighter bubble = more involved (snipes made + times sniped) · orange = mostly sniper, blue = mostly victim, purple = both · thicker line = more snipes · arrow points at the victim · drag, scroll to zoom, click a bubble to isolate it' });
   const stage = el('div', { class: 'graph-stage' }, canvas, tip, legend);
   panel.append(stage);
   let ctx = null;
@@ -114,22 +114,24 @@ export function mount(panel) {
     for (const l of graph.links) {
       const on = !focus || l.source === focus || l.target === focus || l === hoverEdge;
       const t = Math.pow(l.n / graph.maxN, 0.6);
-      const a = on ? 0.2 + 0.75 * t : 0.04;
-      const col = focus && on ? EDGE_HI : EDGE;
-      const width = 0.7 + 3.4 * t;
+      const a = focus ? (on ? 0.3 + 0.65 * t : 0.03) : 0.08 + 0.6 * t;
+      const width = 0.5 + 2.8 * t;
       const c = control(l);
       const sd = Math.hypot(c.x - l.source.x, c.y - l.source.y) || 1;
       const ed = Math.hypot(l.target.x - c.x, l.target.y - c.y) || 1;
       const x0 = l.source.x + ((c.x - l.source.x) / sd) * l.source.r, y0 = l.source.y + ((c.y - l.source.y) / sd) * l.source.r;
       const ux = (l.target.x - c.x) / ed, uy = (l.target.y - c.y) / ed;
       const x1 = l.target.x - ux * (l.target.r + 2), y1 = l.target.y - uy * (l.target.r + 2);
-      ctx.strokeStyle = `rgba(${col[0]},${col[1]},${col[2]},${a})`;
-      ctx.fillStyle = ctx.strokeStyle;
+      const grad = ctx.createLinearGradient(x0, y0, x1, y1);   // edge fades from the sniper's colour to the victim's
+      grad.addColorStop(0, nodeColor(l.source, graph.maxTotal, a, 8));
+      grad.addColorStop(1, nodeColor(l.target, graph.maxTotal, a, 8));
+      ctx.strokeStyle = grad;
+      ctx.fillStyle = nodeColor(l.target, graph.maxTotal, Math.min(1, a + 0.15), 8);
       ctx.lineWidth = width;
-      ctx.shadowColor = `rgba(${EDGE[0]},${EDGE[1]},${EDGE[2]},0.9)`;
-      ctx.shadowBlur = on && t > 0.45 ? 10 * t : 0;
+      ctx.shadowColor = nodeColor(l.source, graph.maxTotal, 0.8, 8);
+      ctx.shadowBlur = on && focus && t > 0.3 ? 8 * t : 0;
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo(c.x, c.y, x1, y1); ctx.stroke();
-      const s = 5 + width * 1.5;                                   // arrowhead
+      const s = 4 + width * 1.5;                                   // arrowhead
       ctx.beginPath();
       ctx.moveTo(x1 + ux * 1, y1 + uy * 1);
       ctx.lineTo(x1 - ux * s - uy * s * 0.5, y1 - uy * s + ux * s * 0.5);
@@ -141,8 +143,8 @@ export function mount(panel) {
     for (const n of graph.nodes) {
       const on = lit(n);
       ctx.globalAlpha = on ? 1 : 0.22;
-      ctx.fillStyle = n === focus ? NODE_HI : NODE;
-      ctx.shadowColor = NODE; ctx.shadowBlur = on ? 8 + n.r * 0.5 : 0;
+      ctx.fillStyle = nodeColor(n, graph.maxTotal, 1, n === focus ? 14 : 0);
+      ctx.shadowColor = nodeColor(n, graph.maxTotal, 0.9, 10); ctx.shadowBlur = on ? 6 + n.r * 0.5 : 0;
       ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.fill();
     }
     ctx.shadowBlur = 0;
@@ -153,7 +155,7 @@ export function mount(panel) {
     ctx.lineJoin = 'round';
     for (const n of graph.nodes) {
       const on = lit(n);
-      const fade = n === focus || (focus && on) ? 1 : clamp((view.k - 0.35) / 0.4, n.r > 16 ? 0.8 : 0, 1);
+      const fade = n === focus || (focus && on) ? 1 : (n.rank < LABELS_ALWAYS ? 1 : clamp((view.k - 0.9) / 0.6, 0, 1));
       if (fade <= 0.02) continue;
       ctx.globalAlpha = (on ? 1 : 0.2) * fade;
       ctx.lineWidth = 3 / view.k; ctx.strokeStyle = 'rgba(8,9,12,0.9)';
@@ -278,7 +280,7 @@ export function mount(panel) {
   async function load() {
     summary.textContent = 'Loading…';
     data = await api(`/graph/${source}`);
-    if (!data.users.length) { graph = { nodes: [], links: [], maxN: 1 }; render(summary, empty('No one on the roster yet.')); requestDraw(); return; }
+    if (!data.users.length) { graph = { nodes: [], links: [], maxN: 1, maxTotal: 1 }; render(summary, empty('No one on the roster yet.')); requestDraw(); return; }
     const top = Object.values(data.cells || {}).reduce((m, row) => Math.max(m, ...Object.values(row || {}), 0), 1);
     minSlider.max = String(Math.max(1, top));
     minLink = Math.min(minLink, Number(minSlider.max)); minSlider.value = String(minLink); minOut.textContent = String(minLink);

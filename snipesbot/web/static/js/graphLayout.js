@@ -1,12 +1,26 @@
 // Graph data + force layout for the Graph tab. Pure: no DOM, no randomness, so it
 // can be unit-tested in Node and always settles into the same picture.
 
-/** Bubble radius from "snipes made". sqrt keeps a 100-snipe person from swallowing the page. */
-export const radiusFor = (snipes) => 5 + 3.2 * Math.sqrt(Math.max(0, snipes));
+/** Bubble radius from total involvement (snipes made + times sniped). sqrt keeps a 100-snipe person from swallowing the page. */
+export const radiusFor = (total) => 5 + 3.2 * Math.sqrt(Math.max(0, total));
+
+/** 0 = only ever sniped (blue) ... 1 = only ever sniping (orange). Nobody involved = 0.5. */
+export const roleRatio = (snipes, sniped) => (snipes + sniped > 0 ? snipes / (snipes + sniped) : 0.5);
+
+/**
+ * Node colour: hue shows the role (blue victim -> purple balanced -> orange sniper),
+ * lightness shows how involved the person is (busy = bright, quiet = dim).
+ * `a` is alpha. Needs node.ratio / node.total and the graph's maxTotal.
+ */
+export function nodeColor(n, maxTotal, a = 1, boost = 0) {
+  const t = Math.sqrt(n.total / Math.max(1, maxTotal));
+  const hue = (210 + n.ratio * 175) % 360;
+  return `hsla(${hue.toFixed(0)},${(62 + 22 * t).toFixed(0)}%,${(34 + 30 * t + boost).toFixed(0)}%,${a})`;
+}
 
 /**
  * Turn a /matrix/<view> response into nodes and directed links.
- *   node: { id, name, snipes, sniped, r, x, y, vx, vy, fx, fy, out[], in[], neighbors:Set }
+ *   node: { id, name, snipes, sniped, total, ratio, rank, r, x, y, vx, vy, fx, fy, out[], in[], neighbors:Set }
  *   link: { source, target, n }   (source sniped target n times)
  * Links below `minLink` are dropped; people left with no links are "orphans" and can be hidden.
  */
@@ -16,7 +30,8 @@ export function buildGraph(data, { minLink = 1, showOrphans = true } = {}) {
     const snipes = Math.max(0, Number(data.row_totals?.[u.id]) || 0);
     const sniped = Math.max(0, Number(data.col_totals?.[u.id]) || 0);
     byId.set(u.id, {
-      id: u.id, name: u.display || u.id, snipes, sniped, r: radiusFor(snipes),
+      id: u.id, name: u.display || u.id, snipes, sniped, total: snipes + sniped,
+      ratio: roleRatio(snipes, sniped), rank: 0, r: radiusFor(snipes + sniped),
       x: 0, y: 0, vx: 0, vy: 0, fx: null, fy: null, out: [], in: [], neighbors: new Set(),
     });
   });
@@ -42,6 +57,8 @@ export function buildGraph(data, { minLink = 1, showOrphans = true } = {}) {
   let nodes = [...byId.values()];
   if (!showOrphans) nodes = nodes.filter((n) => n.neighbors.size > 0);
   const maxN = links.reduce((m, l) => Math.max(m, l.n), 1);
+  const maxTotal = nodes.reduce((m, n) => Math.max(m, n.total), 1);
+  [...nodes].sort((p, q) => q.total - p.total).forEach((n, i) => { n.rank = i; });
 
   // Deterministic sunflower spiral: the server sends people biggest-first, so the big
   // bubbles start in the middle and the physics only has to tidy up.
@@ -51,7 +68,7 @@ export function buildGraph(data, { minLink = 1, showOrphans = true } = {}) {
     n.x = Math.cos(angle) * dist;
     n.y = Math.sin(angle) * dist;
   });
-  return { nodes, links, maxN };
+  return { nodes, links, maxN, maxTotal };
 }
 
 /**
@@ -90,7 +107,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
         let d2 = dx * dx + dy * dy;
         if (d2 < 1) { dx = (i - j) * 0.5 || 0.5; dy = 0.5; d2 = dx * dx + dy * dy; }
         const d = Math.sqrt(d2);
-        const f = (alpha * 1900 * (1 + 0.03 * a.r * b.r)) / Math.max(d2, 400);
+        const f = (alpha * 3400 * (1 + 0.03 * a.r * b.r)) / Math.max(d2, 600);
         const fx = (dx / d) * f, fy = (dy / d) * f;
         a.vx -= fx; a.vy -= fy;
         b.vx += fx; b.vy += fy;
@@ -120,7 +137,7 @@ export function createSimulation(nodes, links, { gravity = 0.05 } = {}) {
         const a = nodes[i], b = nodes[j];
         const dx = b.x - a.x, dy = b.y - a.y;
         const d = Math.sqrt(dx * dx + dy * dy) || 0.01;
-        const min = a.r + b.r + 8;
+        const min = a.r + b.r + 12;
         if (d >= min) continue;
         const push = ((min - d) / d) * 0.5;
         const aFixed = a.fx != null, bFixed = b.fx != null;
