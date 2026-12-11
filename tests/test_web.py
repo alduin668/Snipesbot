@@ -240,7 +240,7 @@ def wait_done(client, run_id, timeout=5):
 
 def test_maintenance_registry_and_running_a_task(env, client, slack):
     tasks = client.get("/api/maintenance/tasks").get_json()
-    assert set(tasks) == {"sync", "refresh_names", "recover_manuals", "diagnose", "selftest", "selftest_clear"}
+    assert set(tasks) == {"sync", "refresh_names", "season_report", "recover_manuals", "diagnose", "selftest", "selftest_clear"}
     assert tasks["selftest"]["dangerous"] and [p["name"] for p in tasks["sync"]["params"]] == ["since", "full", "repair_reactions"]
     run = client.post("/api/maintenance/diagnose/run", json={}, headers=H).get_json()["run_id"]
     done = wait_done(client, run)
@@ -304,3 +304,16 @@ def test_a_sync_running_in_another_process_is_visible_but_not_ours(env, client, 
     assert client.get("/api/maintenance/status").get_json()["external_sync"] is False
     env.store.locks.acquire("sync", 60)                                # our own lock is not "external"
     assert client.get("/api/maintenance/status").get_json()["external_sync"] is False
+
+
+def test_season_report_is_served_and_is_a_maintenance_task(client):
+    r = client.get("/api/season-report.html")
+    assert r.status_code == 200 and b"Leaderboard" in r.data and r.mimetype == "text/html"
+    assert "attachment" in client.get("/api/season-report.html?download=1").headers["Content-Disposition"]
+    assert "season_report" in client.get("/api/maintenance/tasks").get_json()
+
+
+def test_season_report_task_writes_the_file(env, client):
+    run = client.post("/api/maintenance/season_report/run", json={}, headers=H).get_json()["run_id"]
+    assert wait_done(client, run)["ok"]
+    assert (env.cfg.data_dir / "reports" / "season_report.html").read_text().startswith("<!doctype html>")

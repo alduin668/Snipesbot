@@ -9,7 +9,9 @@ const desc = (obj) => Object.entries(obj).sort((a, b) => (b[1] - a[1]) || String
 export function mount(panel) {
   const run = el('button', { type: 'button', class: 'btn', text: 'Run fresh analysis' });
   const body = el('div', { style: 'margin-top:14px' });
-  panel.append(run, body);
+  const report = el('a', { class: 'btn', href: '/api/season-report.html', target: '_blank', rel: 'noopener', text: 'Season report' });
+  const save = el('a', { class: 'btn', href: '/api/season-report.html?download=1', text: 'Download report' });
+  panel.append(run, ' ', report, ' ', save, body);
 
   async function load() {
     render(body, 'Loading…');

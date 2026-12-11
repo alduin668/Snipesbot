@@ -5,7 +5,7 @@ from datetime import datetime
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
-from ...services import exports, maintenance, sync as sync_service
+from ...services import exports, maintenance, season_report, sync as sync_service
 from ...store import Busy
 from ..deps import env
 from ..serializers import ViewContext, entry_view
@@ -53,6 +53,14 @@ def export_xlsx():
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="snipes_log.xlsx"'},
     )
+
+
+@bp.get("/season-report.html")
+def season_report_page():
+    """The season-end report, built fresh. ?download=1 saves it instead of showing it."""
+    page = season_report.build(env(), request.args.get("title") or "Snipes season report")
+    headers = {"Content-Disposition": 'attachment; filename="season_report.html"'} if request.args.get("download") else {}
+    return Response(page, mimetype="text/html", headers=headers)
 
 
 @bp.get("/maintenance/status")

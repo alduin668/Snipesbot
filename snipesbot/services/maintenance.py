@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional
 
 from ..env import Env
 from ..models import PENDING_KINDS
-from . import files, legacy, people, selftest, sync as sync_service
+from . import files, legacy, people, season_report, selftest, sync as sync_service
 from ..store import Busy
 
 Progress = Callable[[str], None]
@@ -55,6 +55,14 @@ def _run_sync(env: Env, params: dict, progress: Progress):
 def _refresh_names(env: Env, params: dict, progress: Progress):
     n = people.refresh_directory(env, force=True)
     progress(f"Cached {n} member names." if n else "Couldn't read the member list (the bot needs the users:read scope).")
+
+
+def _season_report(env: Env, params: dict, progress: Progress):
+    path = env.cfg.data_dir / "reports" / "season_report.html"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(season_report.build(env, (params.get("title") or "").strip() or "Snipes season report"), encoding="utf-8")
+    progress(f"Wrote {path}")
+    progress("You can also open it in the browser from the Analysis tab (Season report).")
 
 
 def _recover(env: Env, params: dict, progress: Progress):
@@ -124,6 +132,10 @@ TASKS: "OrderedDict[str, Task]" = OrderedDict((t.key, t) for t in (
     Task("refresh_names", "Refresh names",
          "Reads the workspace member list so every @mention and id shows as a real name. "
          "Also runs automatically with each sync (at most once a day).", _refresh_names),
+    Task("season_report", "Season report",
+         "Builds the season-end report (every analysis on one presentable page) and saves it as "
+         "reports/season_report.html in the data folder. The Analysis tab links to a live copy.",
+         _season_report),
     Task("recover_manuals", "Recover manual decisions from reactions",
          "One-time: treats Zeke's own classification reactions on undecided photos as manual decisions. "
          "Only needed after migrating from the old JSON files.",
