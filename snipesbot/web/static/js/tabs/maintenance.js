@@ -7,7 +7,8 @@ export function mount(panel) {
   const banner = el('div', { class: 'run-banner', role: 'status', 'aria-live': 'polite', hidden: '' });
   const list = el('div');
   const output = el('div', { class: 'console', style: 'display:none' });
-  panel.append(banner, list, output);
+  const download = el('a', { class: 'btn', href: '/api/database.sqlite', text: '⬇ Download database (.db)' });
+  panel.append(el('div', { class: 'review-controls' }, download), banner, list, output);
 
   const buttons = [];                 // { key, btn }
   let poll = null;                    // polling the run we started (or resumed)

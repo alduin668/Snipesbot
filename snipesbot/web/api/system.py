@@ -55,6 +55,27 @@ def export_xlsx():
     )
 
 
+@bp.get("/database.sqlite")
+def download_database():
+    """A consistent snapshot of the SQLite database (safe while the bot is writing)."""
+    import os, sqlite3, tempfile, time as _time
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        dest = sqlite3.connect(tmp)
+        try:
+            env().store.db.conn().backup(dest)
+        finally:
+            dest.close()
+        with open(tmp, "rb") as f:
+            data = f.read()
+    finally:
+        os.unlink(tmp)
+    name = "snipesbot-%s.db" % _time.strftime("%Y%m%d-%H%M")
+    return Response(data, mimetype="application/vnd.sqlite3",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @bp.get("/season-report.html")
 def season_report_page():
     """The season-end report, built fresh. ?download=1 saves it instead of showing it."""
