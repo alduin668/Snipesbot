@@ -161,6 +161,8 @@ def test_files_are_served_from_the_archive_and_unknown_ids_are_refused(env, clie
 
 def test_special_tab_flow(env, client):
     e = add(env, 1, "deer?", kind=Kind.SPECIAL)
+    page = client.get("/api/special?limit=1&offset=0").get_json()
+    assert page["total"] == 1 and len(page["entries"]) == 1 and client.get("/api/special?limit=1&offset=1").get_json()["entries"] == []
     listed = client.get("/api/special").get_json()["entries"]
     assert [x["id"] for x in listed] == [e.id] and listed[0]["derived_entries"] == []
     bad = client.post(f"/api/special/{e.id}/create", json={"kind": "snipe", "sniper": "deer", "sniped": []}, headers=H)

@@ -64,8 +64,10 @@ export function photoEl(entry) {
  *                    the chips and buttons stay pinned underneath. Used for one-at-a-time.
  *   onChange(updatedEntry)  after a state button succeeds
  *   onNotable(updatedEntry) after the notable toggle (optional)
+ *   controls({ users, setBusy })  optional: an element that REPLACES the sniped chips and the
+ *                    state buttons (the Special tab puts its own create form here)
  */
-export async function createEntryCard(entry, { onChange, onNotable, layout = 'stack' } = {}) {
+export async function createEntryCard(entry, { onChange, onNotable, layout = 'stack', controls = null } = {}) {
   const users = await loadUsers();
   const focus = layout === 'focus';
 
@@ -165,16 +167,18 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
   buttons.append(star);
 
   // ---- assembly -------------------------------------------------------------------------------------------
+  const custom = controls ? controls({ users, setBusy }) : null;
+  const controlNodes = custom ? [custom] : [chipRow, buttons];
   if (focus) {
     thread.append(beforeEl, earlier, caption, afterEl, later, repliesEl);
     card.append(header,
       el('div', { class: 'focus-body' },
         el('div', { class: 'focus-media' }, photo, extras),
-        el('div', { class: 'focus-side' }, thread, el('div', { class: 'focus-controls' }, chipRow, buttons))));
+        el('div', { class: 'focus-side' }, thread, el('div', { class: 'focus-controls' }, ...controlNodes))));
   } else {
     card.append(header,
       el('div', { class: 'entry-stack' }, beforeEl, earlier, photo, extras, caption, afterEl, later, repliesEl),
-      chipRow, buttons);
+      ...controlNodes);
     if (!entry.extra_files.length) extras.remove();
   }
   loadContext();

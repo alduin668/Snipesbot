@@ -1,27 +1,19 @@
-import { api } from '../api.js';
+import { api, query } from '../api.js';
 import { createChipInput } from '../chipInput.js';
-import { filePlaceholder, photoEl } from '../entryCard.js';
-import { el, empty, fromHtml, html, render } from '../dom.js';
+import { createEntryCard } from '../entryCard.js';
+import { el } from '../dom.js';
+import { createPagedList } from '../pagedList.js';
 import { loadUsers } from '../users.js';
 
 const NEEDS_SNIPED = new Set(['snipe', 'snope']);
+const SPECIAL_KINDS = [['snipe', 'Snipe'], ['snope', 'Snope'], ['not_a_snipe', 'NAS'], ['incorrect_snipe', 'Missnipe']];
 
-function card(entry, users, reload) {
-  const node = fromHtml(html`
-    <div class="card entry-card">
-      <div class="entry-header"><span>${entry.sniper}'s photo</span> <span class="badge special">Special</span></div>
-      <div class="entry-stack"><div class="media"></div><div class="ctx-msg caption-msg">📷 <strong>${entry.sniper}:</strong> <span class="caption"></span></div></div>
-      <div class="derived"></div>
-      <div class="special-form"></div>
-      <div class="resolve-row"></div>
-    </div>`);
-  const media = node.querySelector('.media');
-  media.append(photoEl(entry));
-  entry.extra_files.forEach((f) => media.append(filePlaceholder(f), ' '));
-  const cap = node.querySelector('.caption');
-  if (entry.caption) cap.textContent = entry.caption; else cap.append(el('em', { text: '(no caption)' }));
+/** What the Special card shows where the Review card has its state buttons: the records
+ *  already made from this photo, a form to make another, and Dismiss. */
+function specialControls(entry, users, reload) {
+  const wrap = el('div', { class: 'special-controls' });
 
-  const derived = node.querySelector('.derived');
+  const derived = el('div', { class: 'derived' });
   if (!entry.derived_entries.length) derived.append(el('div', { class: 'review-mode-label', text: 'Nothing created from this one yet.' }));
   else {
     derived.className = 'special-derived';
@@ -30,16 +22,14 @@ function card(entry, users, reload) {
       d.sniped_display.length ? el('span', { text: '→ ' + d.sniped_display.join(', ') }) : '')));
   }
 
-  const kind = el('select', { class: 'special-kind' },
-    ...[['snipe', 'Snipe'], ['snope', 'Snope'], ['not_a_snipe', 'NAS'], ['incorrect_snipe', 'Missnipe']]
-      .map(([v, l]) => el('option', { value: v, text: l })));
+  const kind = el('select', { class: 'special-kind' }, ...SPECIAL_KINDS.map(([v, l]) => el('option', { value: v, text: l })));
   const sniper = createChipInput({ users: () => users, single: true, allowCustom: true, placeholder: 'Sniper — pick, or type + Enter for custom…' });
   const sniped = createChipInput({ users: () => users, allowCustom: true, placeholder: 'Sniped name(s) — pick, or type + Enter for custom…' });
   const create = el('button', { type: 'button', class: 'btn primary', text: 'Create' });
+  const dismiss = el('button', { type: 'button', class: 'btn', text: 'Dismiss — nothing here' });
   const dim = () => { sniped.el.style.opacity = NEEDS_SNIPED.has(kind.value) ? '1' : '0.45'; };
   kind.addEventListener('change', dim);
   dim();
-  node.querySelector('.special-form').append(kind, sniper.el, sniped.el, create);
 
   create.addEventListener('click', async () => {
     const [who] = sniper.ids();
@@ -51,30 +41,34 @@ function card(entry, users, reload) {
       reload();
     } catch (err) { alert(`Couldn't create that: ${err.message}`); create.disabled = false; }
   });
-
-  const dismiss = el('button', { type: 'button', class: 'btn', text: 'Dismiss — nothing here' });
   dismiss.addEventListener('click', async () => {
     if (!confirm('Dismiss this photo as not a snipe at all?')) return;
     dismiss.disabled = true;
     try { await api(`/special/${entry.id}/dismiss`, { method: 'POST' }); reload(); }
     catch (err) { alert(`Couldn't dismiss that: ${err.message}`); dismiss.disabled = false; }
   });
-  node.querySelector('.resolve-row').append(dismiss);
-  return node;
+
+  wrap.append(derived, el('div', { class: 'special-form' }, kind, sniper.el, sniped.el, create), el('div', { class: 'resolve-row' }, dismiss));
+  return wrap;
 }
 
 export function mount(panel) {
-  const refresh = el('button', { type: 'button', class: 'btn', text: 'Refresh' });
-  const list = el('div', { style: 'margin-top:14px' });
-  panel.append(el('div', { class: 'review-controls' }, refresh,
-    el('span', { class: 'review-mode-label', text: 'Photos flagged :fingerprint: — too niche for the detector. Build whatever snipe/snope/NAS/missnipe records fit, with any sniper/sniped name (a real person or anything else).' })), list);
-
-  async function load() {
-    render(list, 'Loading…');
-    const [users, data] = await Promise.all([loadUsers(), api('/special')]);
-    if (!data.entries.length) { render(list, empty('Nothing flagged special right now.')); return; }
-    list.replaceChildren(...data.entries.map((e) => card(e, users, load)));
-  }
-  refresh.addEventListener('click', load);
-  return { activate: load };
+  const refreshBtn = el('button', { type: 'button', class: 'btn', text: 'Refresh' });
+  const list = createPagedList({
+    emptyText: 'Nothing flagged special right now.',
+    storageKey: 'special',
+    header: [refreshBtn, el('span', { class: 'review-mode-label',
+      text: 'Photos flagged :fingerprint: — too niche for the detector. Build whatever snipe/snope/NAS/missnipe records fit, with any sniper/sniped name (a real person or anything else).' })],
+    fetchPage: (page) => api('/special' + query(page)),
+    renderItem: async (entry, ctx) => {
+      const users = await loadUsers();
+      return createEntryCard(entry, {
+        layout: ctx.focus ? 'focus' : 'stack',
+        controls: () => specialControls(entry, users, () => ctx.reload()),
+      });
+    },
+  });
+  refreshBtn.addEventListener('click', () => list.reload());
+  panel.append(list.el);
+  return { activate: () => list.reset() };
 }

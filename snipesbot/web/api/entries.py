@@ -147,7 +147,13 @@ def serve_file(file_id):
 @bp.get("/special")
 def special_list():
     e = env()
-    parents = e.store.entries.special_open()
+    everything = e.store.entries.special_open()
+    try:
+        limit = int(request.args["limit"]) if request.args.get("limit") else None
+        offset = max(0, int(request.args.get("offset") or 0))
+    except ValueError:
+        return jsonify({"error": "limit/offset must be integers"}), 400
+    parents = everything[offset: offset + limit] if limit else everything[offset:]
     children = {p.id: e.store.entries.derived(p.id) for p in parents}
     ctx = ViewContext.build(e, parents + [c for cs in children.values() for c in cs])
     out = []
@@ -155,7 +161,7 @@ def special_list():
         view = entry_view(ctx, parent)
         view["derived_entries"] = [entry_view(ctx, c) for c in children[parent.id]]
         out.append(view)
-    return jsonify({"entries": out})
+    return jsonify({"entries": out, "total": len(everything)})
 
 
 @bp.post("/special/<entry_id>/create")
