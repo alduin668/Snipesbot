@@ -71,7 +71,7 @@ def test_streaks_and_peak_windows_use_local_time_not_utc(env):
     snipe(env, ALICE, [BOB], ts_at(2026, 9, 2, 0, 30))
     snipe(env, ALICE, [BOB], ts_at(2026, 9, 5, 9))
     s = Stats(env)
-    assert s.streaks()[ALICE] == 2
+    assert s.streaks()[ALICE]["best"] == 2
     by_day, by_bucket = s.peak_windows()
     assert by_day == {"Tuesday": 1, "Wednesday": 1, "Saturday": 1}
     assert by_bucket == {"night": 2, "morning": 1}
@@ -82,18 +82,50 @@ def test_time_buckets_cover_the_whole_day():
         "night", "night", "morning", "morning", "afternoon", "afternoon", "evening", "evening", "night", "night"]
 
 
-def test_untouchable_counts_whole_days_since_last_sniped(env):
+def test_untouchable_current_and_highest(env):
     snipe(env, ALICE, [BOB], ts_at(2026, 9, 1, 12))
-    s = Stats(env, now=datetime(2026, 9, 4, 13, tzinfo=NY))
-    assert s.untouchable() == {BOB: 3}
+    snipe(env, ALICE, [BOB], ts_at(2026, 9, 11, 12))   # 10 days after the first
+    s = Stats(env, now=datetime(2026, 9, 14, 13, tzinfo=NY))
+    assert s.untouchable() == {BOB: {"current": 3, "best": 10}}
 
 
-def test_retaliation_speed_and_rivalries(env):
+def test_untouchable_open_stretch_can_be_the_highest(env):
     snipe(env, ALICE, [BOB], ts_at(2026, 9, 1, 12))
-    snipe(env, BOB, [ALICE], ts_at(2026, 9, 1, 14))
+    snipe(env, ALICE, [BOB], ts_at(2026, 9, 3, 12))
+    s = Stats(env, now=datetime(2026, 9, 20, 12, tzinfo=NY))
+    assert s.untouchable() == {BOB: {"current": 17, "best": 17}}
+
+
+def test_streaks_current_and_highest(env):
+    for d in (1, 2, 3, 4, 10, 11):                      # best run 4, latest run 2
+        snipe(env, ALICE, [BOB], ts_at(2026, 9, d, 12))
+    snipe(env, CAROL, [BOB], ts_at(2026, 9, 2, 15))     # long dead
+    s = Stats(env, now=datetime(2026, 9, 11, 20, tzinfo=NY))
+    assert s.streaks() == {ALICE: {"current": 2, "best": 4}, CAROL: {"current": 0, "best": 1}}
+    # Still alive the morning after the last snipe, dead the day after that.
+    assert Stats(env, now=datetime(2026, 9, 12, 9, tzinfo=NY)).streaks()[ALICE]["current"] == 2
+    assert Stats(env, now=datetime(2026, 9, 13, 9, tzinfo=NY)).streaks()[ALICE]["current"] == 0
+
+
+def test_rivalry_score_is_the_smaller_direction(env):
+    for i in range(12):
+        snipe(env, ALICE, [BOB], ts_at(2026, 9, 1 + i, 9))
+    for i in range(6):
+        snipe(env, BOB, [ALICE], ts_at(2026, 9, 1 + i, 20))
+    snipe(env, ALICE, [CAROL], ts_at(2026, 9, 20, 9))   # one-way only: not a rivalry
+    r = Stats(env).rivalries()
+    assert r == [{"pair": tuple(sorted((ALICE, BOB))), "score": 6,
+                  "a_to_b": 12 if ALICE < BOB else 6, "b_to_a": 6 if ALICE < BOB else 12}]
+
+
+def test_retaliation_speed_is_fastest_first_with_counts(env):
+    snipe(env, ALICE, [BOB], ts_at(2026, 9, 1, 12))
+    snipe(env, BOB, [ALICE], ts_at(2026, 9, 1, 14))      # Bob: 2h
+    snipe(env, BOB, [CAROL], ts_at(2026, 9, 2, 12))
+    snipe(env, CAROL, [BOB], ts_at(2026, 9, 2, 22))      # Carol: 10h
     s = Stats(env)
-    assert s.retaliation_speed() == {BOB: 2.0}
-    assert s.rivalries() == [(tuple(sorted((ALICE, BOB))), 2)]
+    assert s.retaliation_speed() == {BOB: {"avg": 2.0, "count": 1}, CAROL: {"avg": 10.0, "count": 1}}
+    assert list(s.retaliation_speed()) == [BOB, CAROL]
 
 
 def test_notable_ratio_needs_a_minimum_sample(env):
@@ -101,3 +133,13 @@ def test_notable_ratio_needs_a_minimum_sample(env):
         snipe(env, ALICE, [BOB], ts_at(2026, 9, 1, 10 + i), notable_auto=(i == 0))
     snipe(env, CAROL, [BOB], ts_at(2026, 9, 1, 15), notable_auto=True)
     assert Stats(env).notable_ratio() == {ALICE: 1 / 3}
+
+
+def test_season_report_renders_every_section(env):
+    from snipesbot.services import season_report
+    snipe(env, ALICE, [BOB], ts_at(2026, 9, 1, 12))
+    snipe(env, BOB, [ALICE], ts_at(2026, 9, 1, 14))
+    page = season_report.build(env, "Fall <2026>")
+    for needle in ("Leaderboard", "Rivalries", "Sniping streaks", "Untouchable", "Retaliation speed",
+                   "When they strike", "Group snipes", "Fall &lt;2026&gt;"):
+        assert needle in page

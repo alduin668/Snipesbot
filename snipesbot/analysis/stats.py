@@ -113,35 +113,61 @@ class Stats:
 
     # -- other stats -----------------------------------------------------------
     def rivalries(self, top_n: int = 5) -> list:
-        pairs: dict = defaultdict(int)
-        for s, victims in self.scored:
-            for target in victims:
-                pairs[tuple(sorted((s.sniper, target)))] += 1
-        return sorted(pairs.items(), key=lambda kv: -kv[1])[:top_n]
+        """Mutual-snipe score per pair = the SMALLER of A->B and B->A (12 vs 6 -> 6), so a
+        pair only ranks high if it is genuinely two-way. Uses the true matrix, so it agrees
+        with the leaderboard. Pairs with a zero side are left out."""
+        cells = self.true_matrix()["cells"]
+        seen, out = set(), []
+        for a, row in cells.items():
+            for b in row:
+                pair = tuple(sorted((a, b)))
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                x, y = pair
+                x_to_y, y_to_x = cells.get(x, {}).get(y, 0), cells.get(y, {}).get(x, 0)
+                score = min(x_to_y, y_to_x)
+                if score > 0:
+                    out.append({"pair": pair, "score": score, "a_to_b": x_to_y, "b_to_a": y_to_x})
+        out.sort(key=lambda r: (-r["score"], -(r["a_to_b"] + r["b_to_a"]), r["pair"]))
+        return out[:top_n]
 
     def streaks(self) -> dict:
+        """{user: {"current", "best"}} in consecutive local days with a confirmed snipe.
+        A streak is still current if the last snipe was today or yesterday."""
         days: dict = defaultdict(set)
         for s in self.snipes:
             days[s.sniper].add(s.local_time(self.tz).date())
+        today = self.now.date()
         out = {}
         for user, ds in days.items():
             ordered = sorted(ds)
-            best = cur = 1
+            best = run = 1
             for prev, nxt in zip(ordered, ordered[1:]):
-                cur = cur + 1 if (nxt - prev).days == 1 else 1
-                best = max(best, cur)
-            out[user] = best
-        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+                run = run + 1 if (nxt - prev).days == 1 else 1
+                best = max(best, run)
+            out[user] = {"current": run if (today - ordered[-1]).days <= 1 else 0, "best": best}
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1]["best"], -kv[1]["current"], kv[0])))
 
     def untouchable(self) -> dict:
-        last: dict = {}
+        """{user: {"current", "best"}} in whole days. current = since they were last sniped;
+        best = their longest stretch between two snipes on them (the open stretch up to
+        now counts too). Scoring snipes only."""
+        times: dict = defaultdict(list)
         for s, victims in self.scored:
             for target in victims:
-                last[target] = max(last.get(target, s.posted_at), s.posted_at)
+                times[target].append(s.posted_at)
         now = self.now.timestamp()
-        return dict(sorted(((u, int((now - t) // 86400)) for u, t in last.items()), key=lambda kv: -kv[1]))
+        out = {}
+        for user, ts in times.items():
+            ts.sort()
+            current = max(0.0, now - ts[-1])
+            longest = max([b - a for a, b in zip(ts, ts[1:])] + [current])
+            out[user] = {"current": int(current // 86400), "best": int(longest // 86400)}
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1]["best"], -kv[1]["current"], kv[0])))
 
     def retaliation_speed(self, window_hours: float = 48) -> dict:
+        """{user: {"avg", "count"}}: average hours to hit back, fastest first."""
         events = sorted(self.scored, key=lambda sv: sv[0].posted_at)
         deltas: dict = defaultdict(list)
         for i, (s, victims) in enumerate(events):
@@ -153,7 +179,8 @@ class Stats:
                     if later.sniper == victim and s.sniper in later_victims:
                         deltas[victim].append(hours)
                         break
-        return {u: sum(h) / len(h) for u, h in deltas.items() if h}
+        out = {u: {"avg": sum(h) / len(h), "count": len(h)} for u, h in deltas.items() if h}
+        return dict(sorted(out.items(), key=lambda kv: (kv[1]["avg"], kv[0])))
 
     def peak_windows(self) -> tuple:
         by_day, by_bucket = defaultdict(int), defaultdict(int)

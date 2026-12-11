@@ -32,21 +32,23 @@ ANALYSES = [
     {"key": "leaderboard", "title": "Leaderboard", "order": "Score high → low",
      "logic": "Score = Snipes − Sniped + Adjustment, from the True matrix. Sorted by score, then by Snipes, then by name. "
               "Ties share a rank and the next rank is skipped (1, 2, 2, 4)."},
-    {"key": "rivalries", "title": "Rivalries", "order": "Most snipes between the pair, high → low",
-     "logic": "For each pair of people, count every scoring snipe between them in either direction "
-              "(A→B and B→A together). The top 5 pairs are shown."},
+    {"key": "rivalries", "title": "Rivalries", "order": "Highest mutual score, high → low",
+     "logic": "A pair's score is the smaller of its two directions: if A sniped B 12 times and B sniped A 6 times, "
+              "the pair scores 6. Counts come from the True matrix (same as the leaderboard). The top 5 pairs are shown."},
     {"key": "no_points", "title": "No-points snipes", "order": "Newest first (recent list); by-sniper high → low",
      "logic": "Snipes that hit someone on the do-not-snipe list. Logged but unscored. "
               "Shows the total, the 20 most recent, and a count per sniper."},
-    {"key": "streaks", "title": "Sniping streaks", "order": "Longest streak (days) high → low",
-     "logic": "For each sniper, the longest run of consecutive calendar days (in the configured timezone) "
-              "on which they posted at least one confirmed snipe. Includes no-points snipes."},
-    {"key": "untouchable", "title": "Untouchable", "order": "Most days since last sniped, high → low",
-     "logic": "For each person who has been sniped (scoring snipes only), the whole days since the most recent "
-              "time they were sniped. Bigger = harder to catch."},
-    {"key": "retaliation_speed", "title": "Retaliation speed", "order": "Slowest average first (hours, high → low)",
+    {"key": "streaks", "title": "Sniping streaks", "order": "Highest streak (days) high → low",
+     "logic": "Consecutive calendar days (configured timezone) on which a person posted at least one confirmed snipe, "
+              "including no-points snipes. Highest = their best run ever. Current = the run still alive "
+              "(last snipe today or yesterday), otherwise 0."},
+    {"key": "untouchable", "title": "Untouchable", "order": "Highest days without being sniped, high → low",
+     "logic": "Scoring snipes only, for people who have been sniped at least once. Current = whole days since they were "
+              "last sniped. Highest = their longest stretch between two snipes on them (the current stretch counts too)."},
+    {"key": "retaliation_speed", "title": "Retaliation speed", "order": "Fastest average first (hours, low → high)",
      "logic": "When A snipes B, look forward up to 48 hours for B sniping A back. The first such reply counts. "
-              "A person's number is the average hours it took them to retaliate. Only people who retaliated appear."},
+              "A person's number is the average hours it took them to retaliate, shown with how many retaliations "
+              "it is based on. Only people who retaliated appear."},
     {"key": "peak_by_day", "title": "Peak days", "order": "Most snipes, high → low",
      "logic": "Confirmed snipes grouped by weekday (local time)."},
     {"key": "peak_by_bucket", "title": "Peak time of day", "order": "Most snipes, high → low",

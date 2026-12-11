@@ -46,7 +46,7 @@ def test_it_still_counts_as_a_snipe_for_activity_just_not_for_points(env):
     env.store.dns.add(BOB)
     s = Stats(env)
     assert s.leaderboard() == []
-    assert s.streaks() == {ALICE: 3}                           # three days in a row of sniping
+    assert s.streaks()[ALICE]["best"] == 3                           # three days in a row of sniping
     assert s.peak_windows()[0] == {"Tuesday": 1, "Wednesday": 1, "Thursday": 1}
     assert s.rivalries() == [] and s.untouchable() == {} and s.retaliation_speed() == {}   # scoring relationships: none
     hits = s.no_points_snipes()

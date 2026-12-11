@@ -91,6 +91,15 @@ def cmd_task(key):
     return run
 
 
+def cmd_season_report(args) -> int:
+    from .services import season_report
+    html = season_report.build(_env(), args.title)
+    with open(args.path, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"Wrote season report to {args.path}")
+    return 0
+
+
 def cmd_bot(args) -> int:
     from .runtime import run_bot
     run_bot()
@@ -122,6 +131,10 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("path", nargs="?", default="snipes_log.xlsx")
     e.set_defaults(func=cmd_export)
 
+    sr = sub.add_parser("season-report", help="write a presentable HTML report of every analysis")
+    sr.add_argument("path", nargs="?", default="season_report.html")
+    sr.add_argument("--title", default="Snipes season report")
+    sr.set_defaults(func=cmd_season_report)
     sub.add_parser("stats", help="print the leaderboard").set_defaults(func=cmd_stats)
     r = sub.add_parser("relink-files", help="reconnect photo files that exist on disk but aren't linked")
     r.add_argument("directory", help="folder to search recursively (e.g. the old data/ directory)")
