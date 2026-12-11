@@ -170,7 +170,7 @@ def test_special_tab_flow(env, client):
     ok = client.post(f"/api/special/{e.id}/create", json={"kind": "snipe", "sniper": "deer", "sniped": [ALICE]}, headers=H)
     assert ok.status_code == 200 and ok.get_json()["sniper"] == "deer"
     assert len(client.get("/api/special").get_json()["entries"][0]["derived_entries"]) == 1
-    assert client.post(f"/api/special/{e.id}/dismiss", headers=H).get_json()["kind"] == "not_a_snipe"
+    assert client.post(f"/api/special/{e.id}/done", headers=H).get_json()["kind"] == "not_a_snipe"
     assert client.get("/api/special").get_json()["entries"] == []
 
 

@@ -182,8 +182,10 @@ def special_create(entry_id):
     return jsonify(_view(child))
 
 
+@bp.post("/special/<entry_id>/done")
 @bp.post("/special/<entry_id>/dismiss")
 def special_dismiss(entry_id):
+    """Finished with this photo: it leaves the Special queue (records already made from it stay)."""
     if _get_or_404(entry_id) is None:
         return jsonify({"error": "not found"}), 404
     return jsonify(_view(svc.dismiss_special(env(), entry_id)))

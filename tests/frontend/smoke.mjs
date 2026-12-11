@@ -133,6 +133,9 @@ $$('.chip-option', sc).find((o) => !o.classList.contains('chip-option-custom')).
 $$('button', sc).find((b) => b.textContent === 'Create').click(); await sleep(1500);
 check('special create adds a derived record', $$('.special-derived-row', $('#tab-special')).length === 1 && $('#tab-special').textContent.includes('deer'));
 
+$$('button', $('#tab-special')).find((b) => b.textContent === '✓ Done').click(); await sleep(1500);
+check('Done takes the photo out of the special queue', $$('.entry-card', $('#tab-special')).length === 0);
+
 // ---------------- Do Not Snipe ----------------
 const dns = await tab('dns', 900);
 const dIn = $('.chip-search', dns); dIn.value = 'Alice'; dIn.dispatchEvent(new window.Event('input')); await sleep(50);

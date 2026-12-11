@@ -26,7 +26,7 @@ function specialControls(entry, users, reload) {
   const sniper = createChipInput({ users: () => users, single: true, allowCustom: true, placeholder: 'Sniper — pick, or type + Enter for custom…' });
   const sniped = createChipInput({ users: () => users, allowCustom: true, placeholder: 'Sniped name(s) — pick, or type + Enter for custom…' });
   const create = el('button', { type: 'button', class: 'btn primary', text: 'Create' });
-  const dismiss = el('button', { type: 'button', class: 'btn', text: 'Dismiss — nothing here' });
+  const done = el('button', { type: 'button', class: 'btn primary', text: '✓ Done' });
   const dim = () => { sniped.el.style.opacity = NEEDS_SNIPED.has(kind.value) ? '1' : '0.45'; };
   kind.addEventListener('change', dim);
   dim();
@@ -41,14 +41,14 @@ function specialControls(entry, users, reload) {
       reload();
     } catch (err) { alert(`Couldn't create that: ${err.message}`); create.disabled = false; }
   });
-  dismiss.addEventListener('click', async () => {
-    if (!confirm('Dismiss this photo as not a snipe at all?')) return;
-    dismiss.disabled = true;
-    try { await api(`/special/${entry.id}/dismiss`, { method: 'POST' }); reload(); }
-    catch (err) { alert(`Couldn't dismiss that: ${err.message}`); dismiss.disabled = false; }
+  done.addEventListener('click', async () => {
+    if (!entry.derived_entries.length && !confirm('Nothing has been created from this photo. Mark it done anyway?')) return;
+    done.disabled = true;
+    try { await api(`/special/${entry.id}/done`, { method: 'POST' }); reload(); }
+    catch (err) { alert(`Couldn't mark that done: ${err.message}`); done.disabled = false; }
   });
 
-  wrap.append(derived, el('div', { class: 'special-form' }, kind, sniper.el, sniped.el, create), el('div', { class: 'resolve-row' }, dismiss));
+  wrap.append(derived, el('div', { class: 'special-form' }, kind, sniper.el, sniped.el, create), el('div', { class: 'resolve-row' }, done, el('span', { class: 'review-mode-label', text: 'Finished with this photo? It leaves the queue; records you made from it stay.' })));
   return wrap;
 }
 
