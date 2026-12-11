@@ -319,3 +319,8 @@ def test_season_report_task_writes_the_file(env, client):
     run = client.post("/api/maintenance/season_report/run", json={}, headers=H).get_json()["run_id"]
     assert wait_done(client, run)["ok"]
     assert (env.cfg.data_dir / "reports" / "season_report.html").read_text().startswith("<!doctype html>")
+
+
+def test_static_files_are_revalidated_so_an_update_is_never_half_cached(client):
+    r = client.get("/static/js/tabs/analysis.js")
+    assert r.status_code == 200 and "no-cache" in r.headers["Cache-Control"]
