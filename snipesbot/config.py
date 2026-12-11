@@ -76,6 +76,7 @@ class Config:
     webapp_host: str = "127.0.0.1"
     webapp_port: int = 8420
     webapp_password: str = ""
+    webapp_admin_password: str = ""    # optional 2nd password: every tab except Search and Graph
 
     # --- Detection ---
     snipe_keywords: tuple = ("snipe", "sniped", "snipes", "sniping")
@@ -183,6 +184,7 @@ def load_config(environ: Optional[Mapping[str, str]] = None, *, load_dotenv_file
         webapp_host=environ.get("WEBAPP_HOST") or defaults.webapp_host,
         webapp_port=int(environ.get("WEBAPP_PORT") or defaults.webapp_port),
         webapp_password=environ.get("WEBAPP_PASSWORD") or "",
+        webapp_admin_password=environ.get("WEBAPP_ADMIN_PASSWORD") or "",
         snipe_keywords=_csv(environ.get("SNIPE_KEYWORDS"), defaults.snipe_keywords),
         snope_keywords=_csv(environ.get("SNOPE_KEYWORDS"), defaults.snope_keywords),
         notable_min_other_stars=int(environ.get("NOTABLE_MIN_OTHER_STARS") or defaults.notable_min_other_stars),

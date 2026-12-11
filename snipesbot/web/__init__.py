@@ -17,7 +17,6 @@ def create_app(env: Env) -> Flask:
     app = Flask(__name__)
     app.config["ENV"] = env
     app.config["RUNNER"] = JobRunner(env)
-    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0   # static JS/CSS: always revalidate, so an update never meets a stale cached script
     # Browsers heuristically cache ES modules; after an update the page script and the API
     # could disagree. "no-cache" = always revalidate (a cheap 304 when nothing changed).
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0

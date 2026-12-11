@@ -17,9 +17,12 @@ const TABS = {
   maintenance: () => import('./tabs/maintenance.js'),
 };
 
+const VIEWER_TABS = new Set(['search', 'graph']);   // the tabs with no admin password
+let viewer = false;
 const mounted = {};
 
 async function show(name) {
+  if (viewer && !VIEWER_TABS.has(name)) name = 'search';
   $$('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   $$('.tab-content').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
   history.replaceState(null, '', `#${name}`);
@@ -62,9 +65,35 @@ async function refreshMeta() {
   }
 }
 
+/** Which tabs this visitor gets, and the unlock / lock control for the admin password. */
+async function start() {
+  let session = { role: 'admin' };
+  try { session = await api('/session'); } catch { /* the server enforces access anyway */ }
+  viewer = session.role === 'viewer';
+  document.body.dataset.role = session.role;
+  const toggle = $('#admin-toggle'), form = $('#admin-form'), pw = $('#admin-pw'), msg = $('#admin-msg');
+  if (viewer) {
+    $$('.tab-btn').forEach((b) => { if (!VIEWER_TABS.has(b.dataset.tab)) b.style.display = 'none'; });
+    toggle.hidden = false;
+    toggle.addEventListener('click', () => { form.hidden = !form.hidden; if (!form.hidden) pw.focus(); });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      msg.textContent = '';
+      try { await api('/admin-login', { method: 'POST', body: { password: pw.value } }); location.reload(); }
+      catch (err) { msg.textContent = err.message; pw.select(); }
+    });
+  } else if (session.admin_protected) {
+    toggle.hidden = false;
+    toggle.textContent = '🔒 Lock admin';
+    toggle.addEventListener('click', async () => { await api('/admin-logout', { method: 'POST' }); location.reload(); });
+  }
+  const wanted = location.hash.slice(1);
+  show(wanted in TABS && (!viewer || VIEWER_TABS.has(wanted)) ? wanted : (viewer ? 'search' : 'livelog'));
+}
+
 initModal();
 $$('.tab-btn').forEach((b) => b.addEventListener('click', () => show(b.dataset.tab)));
-show(location.hash.slice(1) in TABS ? location.hash.slice(1) : 'livelog');
+start();
 refreshMeta();
 setInterval(() => { if (!document.hidden) refreshMeta(); }, 5000);
 window.addEventListener('snipesbot:activity', refreshMeta);          // a task just started or finished

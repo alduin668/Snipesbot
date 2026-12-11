@@ -324,3 +324,51 @@ def test_season_report_task_writes_the_file(env, client):
 def test_static_files_are_revalidated_so_an_update_is_never_half_cached(client):
     r = client.get("/static/js/tabs/analysis.js")
     assert r.status_code == 200 and "no-cache" in r.headers["Cache-Control"]
+
+
+def test_admin_password_locks_everything_but_search_and_graph(env, no_download):
+    import base64
+    env.cfg = env.cfg.with_(webapp_password="door", webapp_admin_password="admin-pw")
+    c = create_app(env).test_client()
+    door = {"Authorization": "Basic " + base64.b64encode(b"x:door").decode()}
+    assert c.get("/api/status").status_code == 401                         # the front door is unchanged
+    assert c.get("/api/session", headers=door).get_json() == {"role": "viewer", "admin_protected": True}
+    for ok in ("/", "/static/js/main.js", "/api/status", "/api/users", "/api/entries", "/api/graph/snipes"):
+        assert c.get(ok, headers=door).status_code != 403, ok
+    locked = ("/api/special", "/api/dns", "/api/database.sqlite", "/api/season-report.html", "/api/analysis",
+              "/api/entries?review=1", "/api/entries?pending=1", "/api/maintenance/tasks")
+    for url in locked:
+        assert c.get(url, headers=door).status_code == 403, url
+    assert c.post("/api/dns", json={"user_id": ALICE}, headers={**door, **H}).status_code == 403
+    # wrong password, then right one: a cookie unlocks the rest
+    assert c.post("/api/admin-login", json={"password": "nope"}, headers={**door, **H}).status_code == 401
+    assert c.post("/api/admin-login", json={"password": "admin-pw"}, headers={**door, **H}).status_code == 200
+    assert c.get("/api/session", headers=door).get_json()["role"] == "admin"
+    for url in ("/api/special", "/api/dns", "/api/maintenance/tasks"):
+        assert c.get(url, headers=door).status_code == 200, url
+    assert c.post("/api/admin-logout", headers={**door, **H}).status_code == 200
+    assert c.get("/api/special", headers=door).status_code == 403
+
+
+def test_admin_cookie_expires_and_dies_with_the_password(env):
+    from snipesbot.web import auth
+    tok = auth._token("pw", 2_000_000_000)
+    assert auth.valid_admin_cookie("pw", tok, now=1_900_000_000)
+    assert not auth.valid_admin_cookie("pw", tok, now=2_000_000_001)       # expired
+    assert not auth.valid_admin_cookie("other", tok, now=1_900_000_000)    # password changed
+    assert not auth.valid_admin_cookie("pw", "garbage") and not auth.valid_admin_cookie("pw", None)
+
+
+def test_admin_login_is_rate_limited(env, no_download):
+    from snipesbot.web import auth
+    auth._fails.clear()
+    env.cfg = env.cfg.with_(webapp_admin_password="admin-pw")
+    c = create_app(env).test_client()
+    codes = [c.post("/api/admin-login", json={"password": "x"}, headers=H).status_code for _ in range(7)]
+    assert codes == [401] * 5 + [429] * 2
+    auth._fails.clear()
+
+
+def test_without_an_admin_password_nothing_changes(client):
+    assert client.get("/api/session").get_json() == {"role": "admin", "admin_protected": False}
+    assert client.get("/api/special").status_code == 200

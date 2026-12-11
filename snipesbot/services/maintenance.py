@@ -100,6 +100,7 @@ def diagnose(env: Env, params: dict, progress: Progress) -> None:
                  "or open the photo in the webapp while Slack still has it (it re-downloads on first view).")
     progress(f"app token      : {'configured' if cfg.app_token else 'not set (the bot cannot start; the webapp is fine)'}")
     progress(f"webapp password: {'set' if cfg.webapp_password else 'NOT SET'}")
+    progress(f"admin password (all tabs but Search/Graph): {'set' if cfg.webapp_admin_password else 'not set'}")
 
     try:
         auth = env.slack.auth_test()
