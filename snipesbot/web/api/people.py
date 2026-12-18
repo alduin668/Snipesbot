@@ -4,15 +4,21 @@ from __future__ import annotations
 from flask import Blueprint, jsonify, request
 
 from ...services import people
-from ..deps import env
+from ..deps import all_envs, env, requested_season
 
 bp = Blueprint("people", __name__)
 
 
 @bp.get("/users")
 def users():
-    """Every user with a cached name, for the 'who was sniped' autocomplete."""
-    names = env().store.names.all()
+    """Every user with a cached name, for the 'who was sniped' autocomplete.
+    `?season=all` merges every season's names (for Search across seasons)."""
+    if requested_season() == "all":
+        names = {}
+        for _season, se in reversed(all_envs()):          # oldest first, so the newest spelling wins
+            names.update(se.store.names.all())
+    else:
+        names = env().store.names.all()
     rows = [{"id": uid, "name": name or "", "display": people.display(uid, names)} for uid, name in names.items()]
     rows.sort(key=lambda u: u["name"].lower())
     return jsonify({"users": rows})

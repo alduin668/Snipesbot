@@ -7,7 +7,8 @@ from typing import Iterable
 from .. import classifier
 from ..env import Env
 from ..models import Entry, Kind
-from ..services import people
+from ..services import context as context_service, people
+from .deps import season_query
 
 INCOMPLETE_LABEL = "Snipe \u2014 who was sniped?"
 
@@ -31,8 +32,8 @@ class ViewContext:
         return cls(env, env.store.names.all(), frozenset(env.store.dns.list()))
 
 
-def photo_url(entry: Entry) -> str | None:
-    return f"/api/files/{entry.file.id}" if entry.file else None
+def photo_url(entry: Entry, suffix: str = "") -> str | None:
+    return f"/api/files/{entry.file.id}{suffix}" if entry.file else None
 
 
 def guessed_ids(entry: Entry) -> list:
@@ -50,8 +51,10 @@ def entry_view(ctx: ViewContext, e: Entry) -> dict:
     guessed = guessed_ids(e)
     no_points = [u for u in e.sniped if u in ctx.dns]
     t = e.local_time(env.cfg.tz)
+    sfx = season_query(env)
     return {
         "id": e.id,
+        "season": env.cfg.season_name if env.read_only else None,     # set only for a closed season's entries
         "kind": e.kind.value,
         "kind_label": INCOMPLETE_LABEL if e.incomplete else e.kind.label,
         "incomplete": e.incomplete,
@@ -70,9 +73,9 @@ def entry_view(ctx: ViewContext, e: Entry) -> dict:
         "no_points_ids": no_points,
         "no_points_display": [people.display(u, names) for u in no_points],
         "caption": people.render_text(e.caption, names),
-        "photo_url": photo_url(e),
+        "photo_url": photo_url(e, sfx),
         "is_video": bool(e.file and e.file.is_video),
-        "extra_files": [{"id": f.id, "name": f.name, "is_video": f.is_video} for f in e.extra_files],
+        "extra_files": [context_service.file_ref_dict(f, sfx) for f in e.extra_files],
         "date_time": t.isoformat(timespec="seconds"),
         "date": t.strftime("%Y-%m-%d"),
         "time": t.strftime("%H:%M:%S"),

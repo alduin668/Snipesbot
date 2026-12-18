@@ -1,6 +1,7 @@
 import { api } from '../api.js';
 import { el, empty, render } from '../dom.js';
 import { buildGraph, createSimulation, nodeColor } from '../graphLayout.js';
+import { createSeasonSelect, seasonQuery } from '../seasons.js';
 
 const SOURCES = [['true', 'True'], ['coded', 'Coded']];
 const LABELS_ALWAYS = 12;   // this many busiest people keep their name visible at any zoom
@@ -26,8 +27,10 @@ export function mount(panel) {
   const orphanBox = el('input', { type: 'checkbox' });
   orphanBox.checked = true;
   const summary = el('div', { class: 'review-mode-label', style: 'margin-top:8px' });
+  const picker = createSeasonSelect({ onChange: () => { userMoved = false; load(); } });
   panel.append(
     el('div', { class: 'review-controls' },
+      picker.el,
       el('div', { class: 'matrix-subtabs' }, ...subtabs),
       el('label', { class: 'review-mode-label' }, 'Hide links under ', minOut, ' ', minSlider),
       el('label', { class: 'review-mode-label' }, 'Gravity ', gravSlider),
@@ -282,7 +285,7 @@ export function mount(panel) {
 
   async function load() {
     summary.textContent = 'Loading…';
-    data = await api(`/graph/${source}`);
+    data = await api(`/graph/${source}` + seasonQuery());
     if (!data.users.length) { graph = { nodes: [], links: [], maxN: 1, maxTotal: 1 }; render(summary, empty('No one on the roster yet.')); requestDraw(); return; }
     const top = Object.values(data.cells || {}).reduce((m, row) => Math.max(m, ...Object.values(row || {}), 0), 1);
     minSlider.max = String(Math.max(1, top));

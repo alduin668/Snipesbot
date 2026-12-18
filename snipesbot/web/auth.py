@@ -44,7 +44,7 @@ _NAMES = {v: k for k, v in LEVELS.items()}
 
 # What a viewer may read. (Everything else needs a reviewer; /api/maintenance/ needs an admin.)
 VIEWER_READS = re.compile(
-    r"^(/|/api/(session|status|users|files/[^/]+|graph/[^/]+|matrix/(coded|manual|true)"
+    r"^(/|/api/(session|status|users|seasons|files/[^/]+|graph/[^/]+|matrix/(coded|manual|true)"
     r"|analysis|analysis/logic|season-report\.html|database\.sqlite"
     r"|entries|entries/[^/]+/(context|replies)))$")
 ADMIN_ONLY = re.compile(r"^/api/maintenance(/|$)")

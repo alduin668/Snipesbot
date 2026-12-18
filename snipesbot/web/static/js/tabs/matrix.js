@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { $, $$, el, empty, html, render } from '../dom.js';
+import { createSeasonSelect, seasonQuery } from '../seasons.js';
 
 const CAPTIONS = {
   coded: 'Read-only — exactly what the bot classified from #snipes. Rows are the sniper, columns are the victim.',
@@ -28,7 +29,8 @@ export function mount(panel) {
   const caption = el('div', { class: 'review-mode-label', style: 'margin-top:8px' });
   const wrap = el('div', { class: 'matrix-scroll', style: 'margin-top:8px' });
   zoom.addEventListener('input', () => wrap.style.setProperty('--zoom', zoom.value / 100));
-  panel.append(el('div', { class: 'review-controls' }, el('div', { class: 'matrix-subtabs' }, ...tabs), refresh,
+  const picker = createSeasonSelect({ onChange: () => load() });
+  panel.append(el('div', { class: 'review-controls' }, picker.el, el('div', { class: 'matrix-subtabs' }, ...tabs), refresh,
     el('label', { class: 'review-mode-label' }, 'Zoom ', zoom)), caption, wrap);
 
   /** Recompute every total and score from what is currently typed in the cells. */
@@ -59,7 +61,7 @@ export function mount(panel) {
     const readOnlyRole = document.body.dataset.role === 'viewer';
     caption.textContent = (readOnlyRole ? READONLY_CAPTIONS : CAPTIONS)[view];
     render(wrap, 'Loading…');
-    const d = await api(`/matrix/${view}`);
+    const d = await api(`/matrix/${view}` + seasonQuery());
     caption.textContent = (d.editable ? CAPTIONS : READONLY_CAPTIONS)[view];
     if (!d.users.length) { render(wrap, empty('No one on the roster yet.')); return; }
     const full = view === 'true';

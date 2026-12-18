@@ -16,6 +16,7 @@ __all__ = ["Store", "Busy", "media_files"]
 class Store:
     def __init__(self, db: Database, files_dir: Path):
         self.db = db
+        self.readonly = db.readonly
         self.entries = EntryStore(db)
         self.archive = ArchiveStore(db, files_dir)
         self.settings = SettingsStore(db)
@@ -28,5 +29,5 @@ class Store:
         self.tests = TestMessageStore(db)
 
     @classmethod
-    def open(cls, cfg) -> "Store":
-        return cls(Database(cfg.db_path), cfg.archive_files_dir)
+    def open(cls, cfg, *, readonly: bool = False) -> "Store":
+        return cls(Database(cfg.db_path, readonly=readonly), cfg.archive_files_dir)

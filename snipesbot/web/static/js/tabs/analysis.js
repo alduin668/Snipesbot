@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { el, html, render } from '../dom.js';
+import { createSeasonSelect, seasonQuery } from '../seasons.js';
 
 const fmt = (v) => (typeof v === 'number' ? v.toFixed(2).replace(/\.00$/, '') : v);
 
@@ -7,15 +8,19 @@ const fmt = (v) => (typeof v === 'number' ? v.toFixed(2).replace(/\.00$/, '') : 
 const desc = (obj) => Object.entries(obj).sort((a, b) => (b[1] - a[1]) || String(a[0]).localeCompare(String(b[0])));
 
 export function mount(panel) {
+  const picker = createSeasonSelect({ onChange: () => load() });
   const run = el('button', { type: 'button', class: 'btn', text: 'Run fresh analysis' });
   const body = el('div', { style: 'margin-top:14px' });
-  const report = el('a', { class: 'btn', href: '/api/season-report.html', target: '_blank', rel: 'noopener', text: 'Season report' });
-  const save = el('a', { class: 'btn', href: '/api/season-report.html?download=1', text: 'Download report' });
-  panel.append(run, ' ', report, ' ', save, body);
+  const report = el('a', { class: 'btn', target: '_blank', rel: 'noopener', text: 'Season report' });
+  const save = el('a', { class: 'btn', text: 'Download report' });
+  panel.append(picker.el, ' ', run, ' ', report, ' ', save, body);
 
   async function load() {
+    const season = seasonQuery();
+    report.href = '/api/season-report.html' + season;                       // the recap for the season being shown
+    save.href = '/api/season-report.html' + (season ? `${season}&download=1` : '?download=1');
     render(body, 'Loading…');
-    const [d, logic] = await Promise.all([api('/analysis'), api('/analysis/logic')]);
+    const [d, logic] = await Promise.all([api('/analysis' + season), api('/analysis/logic')]);
     const order = Object.fromEntries(logic.analyses.map((a) => [a.key, a.order]));
     const dictTable = (title, key, obj) => html`
       <div class="stat-block"><h3>${title}</h3><div class="caption">${order[key] || ''}</div><table><tbody>

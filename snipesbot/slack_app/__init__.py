@@ -17,6 +17,11 @@ def build_app(env: Env, app: Optional[App] = None) -> App:
     add_rate_limit_retry(app.client)
     env.slack = app.client
 
+    @app.middleware
+    def follow_the_active_season(next):
+        env.refresh_season()        # a new season may have been started from the webapp; switch before handling anything
+        next()
+
     @app.event("message")
     def on_message(event):
         events.handle_message_event(env, event)

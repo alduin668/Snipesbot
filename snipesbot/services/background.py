@@ -69,6 +69,13 @@ def run_forever(env: Env, *, sleep=time.sleep, clock=time.time, max_ticks: int |
         sleep(NOTIFY_TICK_SECONDS)
         now = clock()
         try:
+            if env.refresh_season():
+                log.info("now tracking season %s; running a catch-up pass for it", env.cfg.season_name)
+                _sync_quietly(env)
+                next_sync = clock() + cfg.catchup_interval_seconds
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not switch seasons: %s", exc)
+        try:
             notify.run_once(env, now)
         except Exception as exc:  # noqa: BLE001
             log.warning("review notification pass failed: %s", exc)

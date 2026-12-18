@@ -2,6 +2,7 @@ import { api, query } from '../api.js';
 import { createEntryCard } from '../entryCard.js';
 import { $, $$, el, fromHtml, html } from '../dom.js';
 import { createPagedList } from '../pagedList.js';
+import { createSeasonSelect, seasonFor } from '../seasons.js';
 import { loadUsers } from '../users.js';
 
 const KINDS = [['snipe', 'Snipe'], ['snope', 'Snope'], ['likely_snipe', 'Likely snipe'], ['unidentified', 'Unidentified'],
@@ -27,6 +28,8 @@ export function mount(panel) {
       <div class="filter-group"><label for="s-q">Caption contains</label><input type="text" id="s-q" placeholder="text in caption…"></div>
     </div>`);
 
+  const picker = createSeasonSelect({ allowAll: true, onChange: () => { shown = seasonFor({ allowAll: true }); fillUsers().then(() => list.reset()); } });
+  let shown = null;                    // the season the last search ran against (null = never searched)
   const run = el('button', { type: 'button', class: 'btn primary', text: 'Search' });
   const clear = el('button', { type: 'button', class: 'btn', text: 'Clear filters' });
   const count = el('span', { class: 'review-mode-label' });
@@ -34,6 +37,7 @@ export function mount(panel) {
   const params = () => {
     const kinds = $$('.kind:checked', form).map((c) => c.value);
     return {
+      season: seasonFor({ allowAll: true }),
       kind: kinds.length && kinds.length < KINDS.length ? kinds.join(',') : undefined,
       sniper: $('#s-sniper', form).value, sniped: $('#s-sniped', form).value, time: $('#s-time', form).value,
       day: $('#s-day', form).value, notable: $('#s-notable', form).value, manual: $('#s-manual', form).value,
@@ -44,7 +48,7 @@ export function mount(panel) {
   const list = createPagedList({
     emptyText: 'No matches.',
     storageKey: 'search',
-    header: [run, clear, count],
+    header: [picker.el, run, clear, count],
     fetchPage: async (page) => {
       const data = await api('/entries' + query({ ...params(), ...page }));
       count.textContent = `${data.total} match${data.total === 1 ? '' : 'es'}`;
@@ -67,15 +71,23 @@ export function mount(panel) {
   });
   panel.append(form, list.el);
 
-  let ready = false;
+  /** The sniper / victim filters list the people of whichever season(s) are being searched. */
+  async function fillUsers() {
+    const users = await loadUsers(false, seasonFor({ allowAll: true }));
+    for (const id of ['#s-sniper', '#s-sniped']) {
+      const select = $(id, form), keep = select.value;
+      select.replaceChildren(el('option', { value: '', text: 'Any' }), ...users.map((u) => el('option', { value: u.id, text: u.display })));
+      select.value = users.some((u) => u.id === keep) ? keep : '';
+    }
+  }
+
   return {
     async activate() {
-      if (ready) return;
-      ready = true;
-      const users = await loadUsers();
-      for (const id of ['#s-sniper', '#s-sniped']) {
-        $(id, form).append(...users.map((u) => el('option', { value: u.id, text: u.display })));
-      }
+      const wanted = seasonFor({ allowAll: true });
+      if (shown === wanted) return;                  // nothing changed since the last search
+      shown = wanted;                                // (a season picked on another tab counts as a change)
+      await fillUsers();
+      picker.refresh();
       list.reset();
     },
   };

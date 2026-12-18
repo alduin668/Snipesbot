@@ -91,6 +91,8 @@ def describe_locations(env: Env) -> list:
     """Human-readable 'where is everything' lines, independent of Slack."""
     cfg = env.cfg
     return [
+        f"season         : {cfg.season_name or '(unnamed)'}, starting {cfg.season_start.isoformat()}"
+        + (f", ended {cfg.season_end.isoformat()}" if cfg.season_end else ""),
         f"data directory : {cfg.data_dir.resolve()}",
         f"database       : {cfg.db_path.resolve()}",
         f"photo files    : {cfg.archive_files_dir.resolve()}",

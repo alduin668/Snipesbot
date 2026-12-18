@@ -100,23 +100,36 @@ SCHEMA_VERSION = len(_MIGRATIONS)
 
 
 class Database:
-    def __init__(self, path):
+    def __init__(self, path, *, readonly: bool = False):
+        """`readonly=True` opens an existing file that nothing can write to (a closed season):
+        no WAL switch, no migration, and SQLite itself refuses every write."""
         self.path = str(path) if str(path) == ":memory:" else str(Path(path).resolve())
-        if self.path != ":memory:":
+        self.readonly = readonly
+        if readonly:
+            if self.path == ":memory:" or not Path(self.path).exists():
+                raise FileNotFoundError(f"no database at {self.path}")
+        elif self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
-        self._migrate()
+        if not readonly:
+            self._migrate()
 
     # -- connections -----------------------------------------------------
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
         if c is None:
-            c = sqlite3.connect(self.path, timeout=30, isolation_level=None)  # autocommit; we BEGIN ourselves
-            c.row_factory = sqlite3.Row
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("PRAGMA synchronous=NORMAL")
-            c.execute("PRAGMA busy_timeout=30000")
-            c.execute("PRAGMA foreign_keys=ON")
+            if self.readonly:
+                c = sqlite3.connect(f"{Path(self.path).as_uri()}?mode=ro", uri=True, timeout=30, isolation_level=None)
+                c.row_factory = sqlite3.Row
+                c.execute("PRAGMA busy_timeout=30000")
+                c.execute("PRAGMA query_only=ON")
+            else:
+                c = sqlite3.connect(self.path, timeout=30, isolation_level=None)  # autocommit; we BEGIN ourselves
+                c.row_factory = sqlite3.Row
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
+                c.execute("PRAGMA busy_timeout=30000")
+                c.execute("PRAGMA foreign_keys=ON")
             self._local.conn = c
             self._local.depth = 0
         return c
@@ -172,6 +185,26 @@ class Database:
         if c is not None:
             c.close()
             self._local.conn = None
+
+
+def fold(path) -> bool:
+    """Fold a database's write-ahead log into the main file and leave it as one plain file
+    (`journal_mode=DELETE`), so a closed season is a single file you can copy or send.
+    Best effort: returns False (and changes nothing) while another process still has it open."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    try:
+        c = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+        try:
+            c.execute("PRAGMA busy_timeout=5000")
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            mode = c.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return False
+    return str(mode).lower() == "delete"
 
 
 def _split(script: str) -> list:

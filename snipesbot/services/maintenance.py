@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional
 
 from ..env import Env
 from ..models import PENDING_KINDS
-from . import files, legacy, people, season_report, selftest, sync as sync_service
+from . import files, legacy, people, season_report, selftest, seasons as season_service, sync as sync_service
 from ..store import Busy
 
 Progress = Callable[[str], None]
@@ -37,6 +37,7 @@ class Task:
     run: Callable[[Env, dict, Progress], Any]
     params: tuple = ()
     dangerous: bool = False     # asks for confirmation in the UI
+    hidden: bool = False        # runnable, but has its own UI (starting a season) instead of a generic card
 
 
 def _date_to_ts(env: Env, value: str) -> float:
@@ -58,7 +59,7 @@ def _refresh_names(env: Env, params: dict, progress: Progress):
 
 
 def _season_report(env: Env, params: dict, progress: Progress):
-    path = env.cfg.data_dir / "reports" / "season_report.html"
+    path = env.cfg.reports_dir / "season_report.html"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(season_report.build(env, (params.get("title") or "").strip() or "Snipes season report"), encoding="utf-8")
     progress(f"Wrote {path}")
@@ -75,6 +76,11 @@ def _selftest(env: Env, params: dict, progress: Progress):
 
 def _selftest_clear(env: Env, params: dict, progress: Progress):
     progress(selftest.clear_test_batch(env))
+
+
+def _new_season(env: Env, params: dict, progress: Progress):
+    return season_service.apply(env, params.get("name", ""), params.get("start", ""), keep_dns=bool(params.get("keep_dns", True)),
+                                progress=progress, skip_sync=bool(params.get("skip_sync")))
 
 
 def diagnose(env: Env, params: dict, progress: Progress) -> None:
@@ -142,6 +148,9 @@ TASKS: "OrderedDict[str, Task]" = OrderedDict((t.key, t) for t in (
          "Only needed after migrating from the old JSON files.",
          _recover, dangerous=True),
     Task("diagnose", "Diagnose", "Checks the Slack connection, permissions, and data.", diagnose),
+    Task("new_season", "Start a new season",
+         "Closes the current season and starts an empty one. Use the Seasons section above.",
+         _new_season, hidden=True, dangerous=True),
     Task("selftest", "Run detector self-test",
          "Posts six synthetic photos to the channel and classifies them. Clear them afterwards.",
          _selftest, dangerous=True),
@@ -191,7 +200,7 @@ class JobRunner:
             run["ok"], run["error"] = False, f"{type(exc).__name__}: {exc}"
             run["lines"].append(f"FAILED: {run['error']}")
         finally:
-            self.env.store.db.close()   # this thread's connection
+            self.env.close_connections()   # this thread's connections (the season may just have changed)
             run["finished"] = time.time()
             run["done"] = True
 

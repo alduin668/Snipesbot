@@ -8,7 +8,7 @@ from flask import Blueprint, jsonify, request, send_file
 from ...analysis.stats import day_name, time_bucket
 from ...models import PENDING_KINDS, Kind
 from ...services import archiver, context as context_service, entries as svc
-from ..deps import env
+from ..deps import all_envs, env, requested_season
 from ..serializers import ViewContext, entry_view
 
 bp = Blueprint("entries", __name__)
@@ -27,6 +27,21 @@ def _view(entry):
     return entry_view(ViewContext.build(env(), [entry]), entry)
 
 
+def _matching(e, args: dict) -> list:
+    """Entries of one season that satisfy the listing's filters (see list_entries)."""
+    found = e.store.entries.find(
+        kinds=args["kinds"], manual=args["manual"], sniper=args["sniper"], text=args["text"],
+        newest_first=args["newest_first"])
+    tz = e.cfg.tz
+    sniped, day, bucket, notable, review = args["sniped"], args["day"], args["bucket"], args["notable"], args["review"]
+    return [x for x in found
+            if (not sniped or sniped in x.sniped)
+            and (not day or day_name(x, tz) == day)
+            and (not bucket or time_bucket(x.local_time(tz).hour) == bucket)
+            and (notable is None or x.notable == notable)
+            and (not review or x.needs_review)]
+
+
 @bp.get("/entries")
 def list_entries():
     """One listing endpoint for the Review Queue, Manual Decisions and Search tabs.
@@ -34,8 +49,10 @@ def list_entries():
     Filters: review (pending + snipes with nobody sniped), pending, kind (csv), manual,
     notable, sniper, sniped, day, time, q.
     Paging: limit (omit for all) and offset. Review is oldest-first by default.
+    Season: `season=NAME` lists a closed season (read-only); `season=all` lists every season
+    together (each entry says which one it came from).
     """
-    e = env()
+    e = env(allow_all=True)
     pending, review = _flag("pending"), _flag("review")
     kinds = _csv("kind")
     try:
@@ -48,25 +65,32 @@ def list_entries():
         kind_filter = (kind_filter or set(PENDING_KINDS)) & PENDING_KINDS
 
     order = request.args.get("order") or ("asc" if (pending or review) else "desc")
-    found = e.store.entries.find(
-        kinds=kind_filter, manual=_flag("manual"), sniper=request.args.get("sniper") or None,
-        text=(request.args.get("q") or "").strip() or None, newest_first=(order != "asc"),
-    )
-    sniped, day, bucket, notable = request.args.get("sniped"), request.args.get("day"), request.args.get("time"), _flag("notable")
-    tz = e.cfg.tz
-    found = [x for x in found
-             if (not sniped or sniped in x.sniped)
-             and (not day or day_name(x, tz) == day)
-             and (not bucket or time_bucket(x.local_time(tz).hour) == bucket)
-             and (notable is None or x.notable == notable)
-             and (not review or x.needs_review)]
-
-    total = len(found)
+    args = {
+        "kinds": kind_filter, "manual": _flag("manual"), "sniper": request.args.get("sniper") or None,
+        "text": (request.args.get("q") or "").strip() or None, "newest_first": order != "asc",
+        "sniped": request.args.get("sniped"), "day": request.args.get("day"), "bucket": request.args.get("time"),
+        "notable": _flag("notable"), "review": review,
+    }
     try:
         limit = int(request.args["limit"]) if request.args.get("limit") else None
         offset = max(0, int(request.args.get("offset") or 0))
     except ValueError:
         return jsonify({"error": "limit/offset must be integers"}), 400
+
+    if requested_season() == "all":
+        # One query per season file, merged by posting time. Slack user ids are the same in every
+        # season, so a person is one person throughout; each entry is rendered by its own season.
+        pairs = [(se, x) for _season, se in all_envs() for x in _matching(se, args)]
+        pairs.sort(key=lambda p: float(p[1].message_ts), reverse=args["newest_first"])
+        total = len(pairs)
+        page = pairs[offset: offset + limit] if limit else pairs[offset:]
+        contexts = {}
+        for se in {id(se): se for se, _x in page}.values():
+            contexts[id(se)] = ViewContext.build(se, [x for s2, x in page if s2 is se])
+        return jsonify({"entries": [entry_view(contexts[id(se)], x) for se, x in page], "total": total})
+
+    found = _matching(e, args)
+    total = len(found)
     page = found[offset: offset + limit] if limit else found[offset:]
     ctx = ViewContext.build(e, page)
     return jsonify({"entries": [entry_view(ctx, x) for x in page], "total": total})

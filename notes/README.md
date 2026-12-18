@@ -103,6 +103,29 @@ the webapp) is locked: edits and sync never change it. Zeke's reactions:
 | 🫆          | send to the **Special** tab                            |
 | ⭐           | notable (Zeke's star, or 3+ other people's; removable) |
 
+## Seasons
+
+A season is a folder: its own SQLite database, its own photos, its own reports.
+
+```
+data/
+  seasons.json                  registry: every season, its dates, its folder, which one is active
+  snipesbot.db, archive/, ...   the first season; it stays exactly where it is ("path": "")
+  seasons/2027-spring/          later seasons: snipesbot.db, archive/files/, reports/
+```
+
+- **Start one:** Maintenance → Seasons (admin), or `python -m snipesbot new-season 2027-spring --start 2027-01-20`.
+  The preview lists exactly what will happen; you type the new name to confirm. It runs a final sync, saves the old
+  season's recap and `.xlsx` in its folder, closes it, creates the empty new season (names and, optionally, the Do Not
+  Snipe list are carried over) and switches. Nothing is deleted.
+- **No restart:** the webapp and the bot both watch `seasons.json` and switch databases within seconds.
+- **Start-date protection:** each season has a start date (and an end date once closed). Photos outside that window are
+  ignored, so Slack's ~90 days of old messages never leak into a fresh season.
+- **Looking back:** Search, Analysis, Matrix and Graph (and the Recap and Database links) have a Season menu for every
+  role; Search also has "All seasons". Closed seasons are opened read-only. Review, Special and Manual are current-season only.
+- **Keep a copy:** once Slack's retention window passes, an old season folder is the only copy of its photos.
+  Zip `data/seasons/<name>/` (and the original `data/` files) and keep it off the server.
+
 ## Admin UI
 
 Live Log · Review Queue · Manual Decisions · Special · Search · Do Not Snipe ·

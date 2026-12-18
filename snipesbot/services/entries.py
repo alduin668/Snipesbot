@@ -117,6 +117,11 @@ def record_photo(env: Env, message: dict, *, source: str = "live") -> tuple:
     refs = [FileRef.from_slack(f) for f in files]
 
     existing = env.store.entries.get_by_message(channel, ts)
+    if existing is None and not env.cfg.season_accepts(ts):
+        # Posted before this season's start (Slack still holds ~90 days of the last one) or after it
+        # closed: it belongs to no entry here. A photo already tracked is refreshed regardless.
+        log.debug("ignoring %s: outside season %s", ts, env.cfg.season_name)
+        return None, False
     if existing is not None:
         changes = {}
         if existing.caption != text:

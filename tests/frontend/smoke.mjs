@@ -192,6 +192,8 @@ check('human matrix grid is editable', $$('.cell-input[data-s]', cp).length > 0)
 // ---------------- Maintenance ----------------
 const m = await tab('maintenance', 900);
 check('maintenance lists the tasks', $$('.card', m).length === 8, String($$('.card', m).length));
+check('maintenance has a Seasons section whose Start button waits for the typed name',
+  !!$('.seasons-section', m) && $('.seasons-section .btn.danger', m).disabled);
 const runBtn = (title) => $('button', $$('.card', m).find((c) => c.textContent.includes(title)));
 const banner = () => $('.run-banner', m);
 check('nothing is shown as running at first', banner().hidden);

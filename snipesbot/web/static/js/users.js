@@ -1,9 +1,9 @@
-import { api } from './api.js';
+import { api, query } from './api.js';
 
-let cache = null;
+const caches = new Map();
 
-/** [{id, name, display}] for every user with a cached name. */
-export async function loadUsers(force = false) {
-  if (!cache || force) cache = (await api('/users')).users || [];
-  return cache;
+/** [{id, name, display}] for every user with a cached name (in the chosen season, or '' for the active one). */
+export async function loadUsers(force = false, season = '') {
+  if (!caches.has(season) || force) caches.set(season, (await api('/users' + query({ season }))).users || []);
+  return caches.get(season);
 }

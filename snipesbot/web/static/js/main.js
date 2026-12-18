@@ -1,6 +1,7 @@
 import { api } from './api.js';
 import { $, $$ } from './dom.js';
 import { initModal } from './modal.js';
+import { loadSeasons, noteActive, onSeasonChange, seasonQuery } from './seasons.js';
 
 const TABS = {
   livelog: () => import('./tabs/livelog.js'),
@@ -64,8 +65,9 @@ async function refreshMeta() {
   try {
     const s = await api('/status');
     const review = s.needs_review ? ` • ${s.needs_review} to review` : '';
-    $('#meta').textContent = `${s.entries} entries${review} • last sync ${s.last_sync ? new Date(s.last_sync).toLocaleString() : 'never'}`;
+    $('#meta').textContent = `${s.season ? s.season + ' • ' : ''}${s.entries} entries${review} • last sync ${s.last_sync ? new Date(s.last_sync).toLocaleString() : 'never'}`;
     showActivity(s.activity);
+    noteActive(s.season);                                  // someone started a new season: refresh the season menus
   } catch {
     $('#meta').textContent = '⚠️ couldn’t reach the server, retrying…';
   }
@@ -89,6 +91,13 @@ async function start() {
 }
 
 initModal();
+// The Recap and Database links follow the season chosen on the Search / Analysis / Matrix / Graph tabs.
+const pointLinks = () => {
+  $('#recap-link').href = '/api/season-report.html' + seasonQuery();
+  $('#db-link').href = '/api/database.sqlite' + seasonQuery();
+};
+onSeasonChange(pointLinks);
+loadSeasons().then(pointLinks);
 $$('.tab-btn').forEach((b) => b.addEventListener('click', () => show(b.dataset.tab)));
 start();
 refreshMeta();

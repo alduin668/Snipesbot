@@ -27,6 +27,7 @@ def status():
     last = e.store.settings.get(sync_service.WATERMARK_KEY)
     return jsonify({
         "activity": _activity(),
+        "season": e.cfg.season_name,
         "entries": e.store.entries.count(),
         "needs_review": e.store.entries.count_needs_review(),
         "last_sync": datetime.fromtimestamp(last, e.cfg.tz).isoformat(timespec="seconds") if last else None,
@@ -71,7 +72,8 @@ def download_database():
             data = f.read()
     finally:
         os.unlink(tmp)
-    name = "snipesbot-%s.db" % _time.strftime("%Y%m%d-%H%M")
+    season = f"{env().cfg.season_name}-" if env().read_only else ""
+    name = "snipesbot-%s%s.db" % (season, _time.strftime("%Y%m%d-%H%M"))
     return Response(data, mimetype="application/vnd.sqlite3",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -79,8 +81,11 @@ def download_database():
 @bp.get("/season-report.html")
 def season_report_page():
     """The season-end report, built fresh. ?download=1 saves it instead of showing it."""
-    page = season_report.build(env(), request.args.get("title") or "Snipes season report")
-    headers = {"Content-Disposition": 'attachment; filename="season_report.html"'} if request.args.get("download") else {}
+    e = env()
+    page = season_report.build(e, request.args.get("title") or (
+        f"Snipes season report \u2014 {e.cfg.season_name}" if e.read_only else "Snipes season report"))
+    filename = f"season_report_{e.cfg.season_name}.html" if e.read_only else "season_report.html"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if request.args.get("download") else {}
     return Response(page, mimetype="text/html", headers=headers)
 
 
@@ -93,7 +98,7 @@ def maintenance_status():
 def tasks():
     return jsonify({k: {"label": t.label, "description": t.description, "dangerous": t.dangerous,
                         "params": [{"name": p.name, "label": p.label, "kind": p.kind, "help": p.help} for p in t.params]}
-                    for k, t in maintenance.TASKS.items()})
+                    for k, t in maintenance.TASKS.items() if not t.hidden})
 
 
 @bp.post("/maintenance/<key>/run")

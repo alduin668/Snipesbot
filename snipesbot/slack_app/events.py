@@ -14,6 +14,7 @@ _SNIPE_REPLY_RE = re.compile(r"#snipe\b", re.IGNORECASE)
 
 
 def handle_message_event(env: Env, event: dict) -> None:
+    env.refresh_season()           # a new season may have been started from the webapp
     cfg = env.cfg
     if event.get("bot_id"):
         return

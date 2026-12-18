@@ -94,6 +94,8 @@ def ensure_name(env: Env, user_id: str) -> str:
     cached = env.store.names.get(user_id)
     if cached:
         return cached
+    if env.read_only:
+        return user_id                              # a closed season never changes; show what it has
     if env.slack is None or time.time() - env._name_misses.get(user_id, 0) < _MISS_RETRY_SECONDS:
         return user_id
     try:
@@ -111,6 +113,8 @@ def ensure_name(env: Env, user_id: str) -> str:
 
 def ensure_names(env: Env, user_ids: Iterable[str], limit: int = 20) -> int:
     """Resolve up to `limit` uncached real user ids. Returns how many were looked up."""
+    if env.read_only:
+        return 0
     known = env.store.names.all()
     looked = 0
     for uid in dict.fromkeys(user_ids):

@@ -1,4 +1,4 @@
-import { api } from './api.js';
+import { api, query } from './api.js';
 import { createChipInput } from './chipInput.js';
 import { el, fromHtml, html } from './dom.js';
 import { loadUsers } from './users.js';
@@ -33,7 +33,7 @@ export function filePlaceholder(f) {
     `${f.is_video ? '🎥' : '📷'} [${label}]${f.name ? ' ' + f.name : ''} `,
     el('span', { class: 'img-hint', text: '(click to load)' }));
   btn.addEventListener('click', () => {
-    const media = el(f.is_video ? 'video' : 'img', { class: 'ctx-inline-img', src: `/api/files/${encodeURIComponent(f.id)}` });
+    const media = el(f.is_video ? 'video' : 'img', { class: 'ctx-inline-img', src: f.url || `/api/files/${encodeURIComponent(f.id)}` });
     if (f.is_video) { media.controls = true; media.preload = 'metadata'; } else media.loading = 'lazy';
     media.addEventListener('error', () => media.replaceWith(el('span', { class: 'img-hint', text: '(file unavailable)' })));
     btn.replaceWith(media);
@@ -76,6 +76,7 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
     <div class="entry-header">
       <span class="entry-title"></span>
       <span class="badge ${entry.kind}${entry.incomplete ? ' incomplete' : ''}">${entry.kind_label}</span>
+      ${entry.season ? html`<span class="badge season" title="From a closed season: read-only.">${entry.season}</span>` : ''}
       ${entry.manually_resolved ? html`<span class="badge manual">manual</span>` : ''}
       ${entry.no_points_ids.length ? html`<span class="badge nopoints" title="A snipe of someone on the do-not-snipe list is logged, but earns nobody points.">no points · ${entry.no_points_display.join(', ')} is do-not-snipe</span>` : ''}
       ${entry.permalink ? html`<a href="${entry.permalink}" target="_blank" rel="noopener">open in Slack</a>` : ''}
@@ -108,7 +109,7 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
   const thread = focus ? el('div', { class: 'focus-thread' }) : null;
   async function loadContext() {
     try {
-      const ctx = await api(`/entries/${entry.id}/context?before=${counts.before}&after=${counts.after}`);
+      const ctx = await api(`/entries/${entry.id}/context` + query({ before: counts.before, after: counts.after, season: entry.season }));
       beforeEl.replaceChildren(...ctx.before.map((m) => messageEl(m)));
       afterEl.replaceChildren(...ctx.after.map((m) => messageEl(m)));
       // In the one-screen layout, keep the photo's own caption in view as context loads around it.
@@ -117,7 +118,7 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
   }
   earlier.addEventListener('click', () => { counts.before += CONTEXT_STEP; loadContext(); });
   later.addEventListener('click', () => { counts.after += CONTEXT_STEP; loadContext(); });
-  api(`/entries/${entry.id}/replies`).then(({ replies }) => {
+  api(`/entries/${entry.id}/replies` + query({ season: entry.season })).then(({ replies }) => {
     if (!replies.length) return;
     repliesEl.replaceChildren(el('div', { class: 'thread-label', text: 'Thread replies' }),
       ...replies.map((m) => messageEl(m, 'reply')));
@@ -168,7 +169,8 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
 
   // ---- assembly -------------------------------------------------------------------------------------------
   const custom = controls ? controls({ users, setBusy }) : null;
-  const controlNodes = custom ? [custom] : [chipRow, buttons];
+  // An entry from a closed season is read-only: no chips, no state buttons, no notable toggle.
+  const controlNodes = entry.season ? [] : custom ? [custom] : [chipRow, buttons];
   if (focus) {
     thread.append(beforeEl, earlier, caption, afterEl, later, repliesEl);
     card.append(header,

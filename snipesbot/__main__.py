@@ -3,6 +3,9 @@ Command line entry point:  python -m snipesbot <command>
 
     migrate [--from DIR] [--recover-manuals]   import the old JSON files once
     sync [--since YYYY-MM-DD] [--full] [--repair-reactions]
+    seasons                                    list every season
+    new-season NAME --start YYYY-MM-DD [--no-dns] [--yes] [--skip-sync]
+                                               close the current season and start an empty one
     export [PATH]                              write the .xlsx log
     stats                                      print the leaderboard
     relink-files DIR                           reconnect photo files found under DIR
@@ -50,6 +53,40 @@ def cmd_sync(args) -> int:
     try:
         sync_service.run_sync(env, since=since, full=args.full, repair_reactions=args.repair_reactions)
     except Busy as exc:
+        print(f"Not started: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_seasons(args) -> int:
+    env = _env()
+    snap = env.snapshot()
+    for s in snap.newest_first():
+        state = "active" if s.name == snap.current.name else "closed"
+        print(f"{s.name:<18} {state:<7} {s.start.isoformat()} \u2192 {s.end.isoformat() if s.end else 'now':<10}  {s.path or '(data dir)'}")
+    return 0
+
+
+def cmd_new_season(args) -> int:
+    from .seasons import SeasonError
+    from .services import seasons as season_service
+    env = _env()
+    plan = season_service.preview(env, args.name, args.start, keep_dns=not args.no_dns)
+    for line in plan["errors"]:
+        print(f"Error: {line}", file=sys.stderr)
+    if not plan["ok"]:
+        return 1
+    for line in plan["warnings"]:
+        print(f"Warning: {line}")
+    print("This will:")
+    for i, line in enumerate(plan["steps"], 1):
+        print(f"  {i}. {line}")
+    if not args.yes and input(f"Type the new season's name ({args.name}) to go ahead: ").strip() != args.name:
+        print("Not confirmed; nothing was changed.")
+        return 1
+    try:
+        season_service.apply(env, args.name, args.start, keep_dns=not args.no_dns, skip_sync=args.skip_sync)
+    except (SeasonError, Busy) as exc:
         print(f"Not started: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -126,6 +163,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--full", action="store_true", help="rescan from the season start")
     s.add_argument("--repair-reactions", action="store_true", help="verify every reaction on Slack")
     s.set_defaults(func=cmd_sync)
+
+    sub.add_parser("seasons", help="list every season").set_defaults(func=cmd_seasons)
+    ns = sub.add_parser("new-season", help="close the current season and start an empty one")
+    ns.add_argument("name", help="e.g. 2027-spring")
+    ns.add_argument("--start", required=True, help="the new season's first day (YYYY-MM-DD)")
+    ns.add_argument("--no-dns", action="store_true", help="start with an empty Do Not Snipe list")
+    ns.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    ns.add_argument("--skip-sync", action="store_true", help="don't run the final sync first (e.g. Slack is unreachable)")
+    ns.set_defaults(func=cmd_new_season)
 
     e = sub.add_parser("export", help="write the .xlsx log")
     e.add_argument("path", nargs="?", default="snipes_log.xlsx")

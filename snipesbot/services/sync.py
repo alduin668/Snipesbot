@@ -56,8 +56,13 @@ def season_start_ts(env: Env) -> float:
 
 
 def run_sync(env: Env, *, since: Optional[float] = None, full: bool = False,
-             repair_reactions: bool = False, progress: Callable[[str], None] = print) -> SyncStats:
-    """Run one sync pass. Raises `store.Busy` if another pass is running."""
+             repair_reactions: bool = False, quick: bool = False,
+             progress: Callable[[str], None] = print) -> SyncStats:
+    """Run one sync pass. Raises `store.Busy` if another pass is running.
+
+    `quick=True` stops after archive + discover + deletions: it never re-checks bot reactions on
+    Slack (the slow, rate-limited part), so it is bounded by the size of the channel. Closing a season
+    uses it; the bot's own timer does the thorough pass later."""
     default_run = since is None and not full
     started = time.time()
     if full:
@@ -79,7 +84,10 @@ def run_sync(env: Env, *, since: Optional[float] = None, full: bool = False,
         stats.archived, stats.replies = res["archived"], res["replies"]
 
         _discover(env, since, stats, progress)
-        _recount(env, stats, repair_reactions, progress)
+        if quick:
+            progress("[sync] quick pass: not re-checking reactions on Slack")
+        else:
+            _recount(env, stats, repair_reactions, progress)
         _detect_deletions(env, since, res["seen"], stats, progress)
 
         if default_run:
@@ -100,9 +108,11 @@ def _recount(env: Env, stats: SyncStats, repair_reactions: bool, progress) -> No
     """Re-run the detector on automatic entries. Slack is only asked about an
     entry whose bot reaction is known to be stale (or for every entry when
     `repair_reactions` asks to verify everything)."""
-    for entry in env.store.entries.all_active():
-        if entry.is_derived or entry.kind is Kind.SPECIAL:
-            continue
+    entries = [e for e in env.store.entries.all_active() if not e.is_derived and e.kind is not Kind.SPECIAL]
+    progress(f"[recount] checking {len(entries)} entries"
+             + (" (verifying every reaction on Slack; Slack rate limits make this slow)" if repair_reactions else ""))
+    slack_calls = 0
+    for entry in entries:
         before = entry
         if not entry.manually_resolved:
             entry = entry_service.reclassify(env, entry, entry.caption)   # also repairs a stale reaction
@@ -111,10 +121,14 @@ def _recount(env: Env, stats: SyncStats, repair_reactions: bool, progress) -> No
                 progress(f"[sync] {entry.id}: {before.kind.value} -> {entry.kind.value}")
         stale = entry.reacted_kind is not entry.kind
         if env.slack is not None and (stale or repair_reactions):
+            slack_calls += 1
+            if slack_calls % 20 == 0:
+                progress(f"[recount] {slack_calls} Slack reaction calls so far")
             if sync_reaction(env, entry.channel, entry.message_ts, entry.kind) and stale:
                 entry = env.store.entries.update(entry.id, reacted_kind=entry.kind)
         if before.reacted_kind is not before.kind and entry.reacted_kind is entry.kind:
             stats.reactions_repaired += 1
+    progress(f"[recount] done ({slack_calls} Slack reaction call(s))")
 
 
 def _detect_deletions(env: Env, since: float, seen: set, stats: SyncStats, progress) -> None:

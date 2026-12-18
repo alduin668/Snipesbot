@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { el, fromHtml, html } from '../dom.js';
+import { createSeasonsSection } from './seasons_section.js';
 
 const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 
@@ -8,9 +9,14 @@ export function mount(panel) {
   const list = el('div');
   const output = el('div', { class: 'console', style: 'display:none' });
   const download = el('a', { class: 'btn', href: '/api/database.sqlite', text: '⬇ Download database (.db)' });
-  panel.append(el('div', { class: 'review-controls' }, download), banner, list, output);
-
   const buttons = [];                 // { key, btn }
+  const seasonsSection = createSeasonsSection({
+    registerButton: (btn) => buttons.push({ key: 'new_season', btn }),
+    onStarted: (runId) => { announce(); watch(runId, 'new_season'); },
+    showError: (message) => { banner.hidden = false; banner.className = 'run-banner failed'; banner.textContent = `Not started: ${message}`; },
+  });
+  panel.append(el('div', { class: 'review-controls' }, download), banner, seasonsSection.el, list, output);
+
   let poll = null;                    // polling the run we started (or resumed)
   let watching = null;                // run id being watched
   let ticker = null;                  // smooth mm:ss between polls
@@ -59,7 +65,7 @@ export function mount(panel) {
   }
 
   function unlock() {
-    buttons.forEach(({ btn }) => { btn.disabled = false; btn.textContent = 'Run'; btn.title = ''; });
+    buttons.forEach(({ btn }) => { btn.disabled = false; btn.textContent = btn.dataset.label || 'Run'; btn.title = ''; });
   }
 
   const announce = () => {
@@ -83,6 +89,10 @@ export function mount(panel) {
           showFinished(run);
           unlock();
           announce();
+          if (run.task === 'new_season') {
+            window.dispatchEvent(new CustomEvent('snipesbot:season'));   // the season menus and header pick up the new season
+            seasonsSection.reload();
+          }
         } else {
           showRunning(run);
           lock(key || run.task, `Waiting for "${run.label}" to finish`);
@@ -171,6 +181,7 @@ export function mount(panel) {
         const tasks = await api('/maintenance/tasks');
         list.replaceChildren(...Object.entries(tasks).map(([k, t]) => taskCard(k, t)));
       }
+      await seasonsSection.reload();
       await resume();
     },
   };

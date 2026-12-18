@@ -10,7 +10,7 @@ from ..services.entries import EntryNotFound, InvalidTransition
 from ..services.maintenance import JobRunner
 from ..store import Busy
 from . import auth
-from .api import compare, compare_import, entries, graph, people, scoring, system
+from .api import compare, compare_import, entries, graph, people, scoring, seasons, system
 
 
 def create_app(env: Env) -> Flask:
@@ -22,12 +22,16 @@ def create_app(env: Env) -> Flask:
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
     auth.install(app, env.cfg)
 
-    for module in (compare, compare_import, entries, graph, people, scoring, system):
+    for module in (compare, compare_import, entries, graph, people, scoring, seasons, system):
         app.register_blueprint(module.bp, url_prefix="/api")
+
+    @app.before_request
+    def _follow_the_active_season():
+        env.refresh_season()      # another process may have started a new season; cheap (one stat, throttled)
 
     @app.teardown_request
     def _release_connection(_exc):
-        env.store.db.close()      # each request runs on its own thread; don't leak its connection
+        env.close_connections()   # each request runs on its own thread; don't leak its connections
 
     @app.get("/")
     def index():

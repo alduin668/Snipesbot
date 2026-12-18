@@ -33,7 +33,7 @@ def _matrix_json(stats, order, row_totals, col_totals, cells, editable):
         "users": [{"id": u, "display": people.display(u, names)} for u in order],
         "row_totals": {u: row_totals.get(u, 0) for u in order},
         "col_totals": {u: col_totals.get(u, 0) for u in order},
-        "cells": cells, "editable": editable and auth.can_edit(),
+        "cells": cells, "editable": editable and auth.can_edit() and not env().read_only,
         "adjustments": {u: stats.adjustments.get(u, 0) for u in order},
     })
 

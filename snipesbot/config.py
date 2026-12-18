@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, replace
-from datetime import date, timezone, tzinfo
+from datetime import date, datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Mapping, Optional
 from zoneinfo import ZoneInfo
@@ -99,14 +99,38 @@ class Config:
 
     timezone_name: str = ""
 
+    # --- Season (filled in from data/seasons.json by Env; see seasons.py) ---
+    season_name: str = ""
+    season_dir: Optional[Path] = None   # None = data_dir itself (the original, pre-seasons layout)
+    season_end: Optional[date] = None   # set once a season is closed
+
     # ------------------------------------------------------------------
     @property
+    def season_root(self) -> Path:
+        """The folder holding this season's database, photos and reports."""
+        return self.season_dir or self.data_dir
+
+    @property
     def db_path(self) -> Path:
-        return self.data_dir / "snipesbot.db"
+        return self.season_root / "snipesbot.db"
 
     @property
     def archive_files_dir(self) -> Path:
-        return self.data_dir / "archive" / "files"
+        return self.season_root / "archive" / "files"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.season_root / "reports"
+
+    def season_accepts(self, ts) -> bool:
+        """Whether a message posted at Slack timestamp `ts` belongs in this season: not before
+        its start date, and not after its end date once it has been closed. This is what keeps
+        Slack's ~90 days of last season's photos (and offseason photos) out of a new season."""
+        try:
+            posted = datetime.fromtimestamp(float(ts), self.tz).date()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return True
+        return posted >= self.season_start and (self.season_end is None or posted <= self.season_end)
 
     @property
     def tz(self) -> tzinfo:

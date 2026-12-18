@@ -12,8 +12,13 @@ from ..store import media_files
 from . import people
 
 
-def shape_message(raw: dict, names: dict) -> dict:
-    """A raw archived message as the UI wants it (plain text; the UI escapes)."""
+def _file_url(file_id, suffix: str) -> str:
+    return f"/api/files/{file_id}{suffix}"
+
+
+def shape_message(raw: dict, names: dict, season_suffix: str = "") -> dict:
+    """A raw archived message as the UI wants it (plain text; the UI escapes).
+    `season_suffix` is '?season=NAME' for a closed season, so its photos are fetched from its own folder."""
     return {
         "user": people.display(raw.get("user"), names),
         "user_id": raw.get("user"),
@@ -21,7 +26,7 @@ def shape_message(raw: dict, names: dict) -> dict:
         "raw": raw.get("text") or "",             # Slack's own text, for Slack's own cards
         "ts": raw.get("ts"),
         "files": [
-            {"id": f.get("id"), "name": f.get("name") or "",
+            {"id": f.get("id"), "name": f.get("name") or "", "url": _file_url(f.get("id"), season_suffix),
              "is_video": (f.get("mimetype") or "").startswith("video/")}
             for f in media_files(raw)
         ],
@@ -45,14 +50,16 @@ def around(env: Env, entry: Entry, before: int | None = None, after: int | None 
     pre = env.store.archive.before(entry.channel, entry.message_ts, max(0, before))
     post = env.store.archive.after(entry.channel, entry.message_ts, max(0, after))
     names = _names_for(env, pre + post)
-    return {"before": [shape_message(m, names) for m in pre],
-            "after": [shape_message(m, names) for m in post]}
+    sfx = _season_suffix(env)
+    return {"before": [shape_message(m, names, sfx) for m in pre],
+            "after": [shape_message(m, names, sfx) for m in post]}
 
 
 def replies(env: Env, entry: Entry) -> list:
     raws = env.store.archive.replies(entry.channel, entry.message_ts)
     names = _names_for(env, raws)
-    return [shape_message(m, names) for m in raws]
+    sfx = _season_suffix(env)
+    return [shape_message(m, names, sfx) for m in raws]
 
 
 def context_texts(env: Env, entry: Entry) -> list:
@@ -63,5 +70,10 @@ def context_texts(env: Env, entry: Entry) -> list:
             + env.store.archive.after(entry.channel, entry.message_ts, n)]
 
 
-def file_ref_dict(f: FileRef) -> dict:
-    return {"id": f.id, "name": f.name, "is_video": f.is_video}
+def _season_suffix(env: Env) -> str:
+    from urllib.parse import quote
+    return f"?season={quote(env.cfg.season_name, safe='')}" if env.read_only else ""
+
+
+def file_ref_dict(f: FileRef, season_suffix: str = "") -> dict:
+    return {"id": f.id, "name": f.name, "url": _file_url(f.id, season_suffix), "is_video": f.is_video}

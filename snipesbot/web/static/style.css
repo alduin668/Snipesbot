@@ -348,3 +348,17 @@ tr.no-points td { color: #8d8d8d; font-style: italic; }
 .role-pill { color: #9fc7ff; font-size: 0.8rem; background: #1a2e46; border: 1px solid #2b4a70; border-radius: 12px; padding: 2px 12px; }
 .role-pill[hidden], #logout[hidden] { display: none; }
 .matrix-table td.big-number { font-size: 1.1rem; font-weight: 700; color: #ffd54f; }
+
+/* Seasons */
+.badge.season { background: #1f3a4d; color: #8ecbff; }
+.season-picker select { min-width: 150px; }
+.seasons-section summary { cursor: pointer; }
+.seasons-section .season-current { margin: 10px 0; }
+.season-form input[type="text"], .season-form input[type="date"] {
+  background: #111; border: 1px solid #333; color: #eee; border-radius: 5px; padding: 5px 8px; font-size: 0.85rem;
+}
+.season-plan { margin: 10px 0; }
+.season-error { color: #ff8a80; margin: 3px 0; }
+.season-warning { color: #ffb74d; margin: 3px 0; }
+.season-steps { margin: 4px 0 0 18px; padding: 0; color: #bbb; font-size: 0.85rem; line-height: 1.5; }
+.seasons-section { border: 1px solid #333; border-radius: 8px; padding: 12px 14px; margin: 14px 0; background: #161616; }
