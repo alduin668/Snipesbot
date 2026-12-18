@@ -17,12 +17,18 @@ const TABS = {
   maintenance: () => import('./tabs/maintenance.js'),
 };
 
-const VIEWER_TABS = new Set(['search', 'graph']);   // the tabs with no admin password
-let viewer = false;
+// Which tabs each role gets (the server enforces the same split on every request).
+const ALL_TABS = Object.keys(TABS);
+const ROLE_TABS = {
+  viewer: new Set(['search', 'analysis', 'matrix', 'graph']),
+  reviewer: new Set(ALL_TABS.filter((t) => t !== 'maintenance')),
+  admin: new Set(ALL_TABS),
+};
+let allowed = ROLE_TABS.admin;
 const mounted = {};
 
 async function show(name) {
-  if (viewer && !VIEWER_TABS.has(name)) name = 'search';
+  if (!allowed.has(name)) name = allowed.has('livelog') ? 'livelog' : 'search';
   $$('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   $$('.tab-content').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
   history.replaceState(null, '', `#${name}`);
@@ -65,30 +71,21 @@ async function refreshMeta() {
   }
 }
 
-/** Which tabs this visitor gets, and the unlock / lock control for the admin password. */
+/** Which tabs this visitor gets, and the role badge / log out button. */
 async function start() {
-  let session = { role: 'admin' };
+  let session = { role: 'admin', login_required: false };
   try { session = await api('/session'); } catch { /* the server enforces access anyway */ }
-  viewer = session.role === 'viewer';
+  allowed = ROLE_TABS[session.role] || ROLE_TABS.viewer;
   document.body.dataset.role = session.role;
-  const toggle = $('#admin-toggle'), form = $('#admin-form'), pw = $('#admin-pw'), msg = $('#admin-msg');
-  if (viewer) {
-    $$('.tab-btn').forEach((b) => { if (!VIEWER_TABS.has(b.dataset.tab)) b.style.display = 'none'; });
-    toggle.hidden = false;
-    toggle.addEventListener('click', () => { form.hidden = !form.hidden; if (!form.hidden) pw.focus(); });
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      msg.textContent = '';
-      try { await api('/admin-login', { method: 'POST', body: { password: pw.value } }); location.reload(); }
-      catch (err) { msg.textContent = err.message; pw.select(); }
-    });
-  } else if (session.admin_protected) {
-    toggle.hidden = false;
-    toggle.textContent = '🔒 Lock admin';
-    toggle.addEventListener('click', async () => { await api('/admin-logout', { method: 'POST' }); location.reload(); });
+  $$('.tab-btn').forEach((b) => { if (!allowed.has(b.dataset.tab)) b.style.display = 'none'; });
+  if (session.login_required) {
+    const pill = $('#role-pill'), logout = $('#logout');
+    pill.textContent = session.role;
+    pill.hidden = logout.hidden = false;
+    logout.addEventListener('click', async () => { await api('/logout', { method: 'POST' }); location.href = '/login'; });
   }
   const wanted = location.hash.slice(1);
-  show(wanted in TABS && (!viewer || VIEWER_TABS.has(wanted)) ? wanted : (viewer ? 'search' : 'livelog'));
+  show(wanted in TABS && allowed.has(wanted) ? wanted : (allowed.has('livelog') ? 'livelog' : 'search'));
 }
 
 initModal();

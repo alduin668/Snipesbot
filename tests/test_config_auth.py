@@ -37,19 +37,33 @@ def test_emoji_lookup_by_kind():
     assert "thumbsup" in cfg.managed_emojis()
 
 
-@pytest.mark.parametrize("host, password, allow, ok", [
-    ("127.0.0.1", "", "", True), ("localhost", "", "", True), ("::1", "", "", True),
-    ("0.0.0.0", "", "", False), ("192.168.1.5", "", "", False),
-    ("0.0.0.0", "secret", "", True), ("0.0.0.0", "", "1", True),
+@pytest.mark.parametrize("host, passwords, allow, ok", [
+    ("127.0.0.1", {}, "", True), ("localhost", {}, "", True), ("::1", {}, "", True),
+    ("0.0.0.0", {}, "", False), ("192.168.1.5", {}, "", False),
+    ("0.0.0.0", {"WEBAPP_ADMIN_PASSWORD": "secret"}, "", True),
+    ("0.0.0.0", {"WEBAPP_VIEWER_PASSWORD": "secret"}, "", True),
+    ("0.0.0.0", {"WEBAPP_PASSWORD": "secret"}, "", True),             # the old name still counts
+    ("0.0.0.0", {}, "1", True),
 ])
-def test_refuses_to_expose_an_unauthenticated_admin_ui(host, password, allow, ok):
-    cfg = load_config({**REQUIRED, "WEBAPP_HOST": host, "WEBAPP_PASSWORD": password}, load_dotenv_file=False)
+def test_refuses_to_expose_an_unauthenticated_web_ui(host, passwords, allow, ok):
+    cfg = load_config({**REQUIRED, "WEBAPP_HOST": host, **passwords}, load_dotenv_file=False)
     environ = {"WEBAPP_ALLOW_INSECURE": allow}
     if ok:
         auth.check_startup(cfg, environ)
     else:
-        with pytest.raises(ConfigError, match="WEBAPP_PASSWORD"):
+        with pytest.raises(ConfigError, match="WEBAPP_ADMIN_PASSWORD"):
             auth.check_startup(cfg, environ)
+
+
+def test_the_three_role_passwords_and_the_legacy_one():
+    cfg = load_config({**REQUIRED, "WEBAPP_VIEWER_PASSWORD": "v", "WEBAPP_REVIEWER_PASSWORD": "r",
+                       "WEBAPP_ADMIN_PASSWORD": "a"}, load_dotenv_file=False)
+    assert auth.passwords(cfg) == {"viewer": "v", "reviewer": "r", "admin": "a"}
+    assert auth.passwords(load_config(REQUIRED, load_dotenv_file=False)) == {}
+    legacy = load_config({**REQUIRED, "WEBAPP_PASSWORD": "old"}, load_dotenv_file=False)
+    assert auth.passwords(legacy) == {"viewer": "old"}                 # the old front door only ever opened read-only tabs
+    both = load_config({**REQUIRED, "WEBAPP_PASSWORD": "old", "WEBAPP_VIEWER_PASSWORD": "new"}, load_dotenv_file=False)
+    assert auth.passwords(both) == {"viewer": "new"}
 
 
 def test_the_default_timezone_is_dst_aware(monkeypatch):

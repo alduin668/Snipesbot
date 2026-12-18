@@ -31,18 +31,19 @@ def add(env, i, caption="", user=CAROL, kind=None):
 
 # ---- auth / CSRF -----------------------------------------------------------------------
 
-def test_password_protects_everything_and_csrf_header_protects_writes(env, no_download):
-    env.cfg = env.cfg.with_(webapp_password="s3cret")
+def test_passwords_protect_everything_and_csrf_header_protects_writes(env, no_download):
+    env.cfg = env.cfg.with_(webapp_admin_password="s3cret")
     c = create_app(env).test_client()
-    assert c.get("/api/status").status_code == 401
-    assert c.get("/").status_code == 401
-    import base64
-    good = {"Authorization": "Basic " + base64.b64encode(b"anyone:s3cret").decode()}
-    bad = {"Authorization": "Basic " + base64.b64encode(b"anyone:wrong").decode()}
-    assert c.get("/api/status", headers=bad).status_code == 401
-    assert c.get("/api/status", headers=good).status_code == 200
-    assert c.post("/api/dns", json={"user_id": ALICE}, headers=good).status_code == 403          # no CSRF header
-    assert c.post("/api/dns", json={"user_id": ALICE}, headers={**good, **H}).status_code == 200
+    assert c.get("/api/status").status_code == 401                      # not logged in
+    assert c.get("/").status_code == 302 and c.get("/").headers["Location"].endswith("/login")
+    assert c.get("/login").status_code == 200                           # the login page itself is public
+    assert c.get("/static/js/login.js").status_code == 200
+    assert c.post("/api/login", json={"password": "wrong"}, headers=H).status_code == 401
+    assert c.post("/api/login", json={"password": "s3cret"}).status_code == 403          # no CSRF header
+    assert c.post("/api/login", json={"password": "s3cret"}, headers=H).status_code == 200
+    assert c.get("/api/status").status_code == 200
+    assert c.post("/api/dns", json={"user_id": ALICE}).status_code == 403                # no CSRF header
+    assert c.post("/api/dns", json={"user_id": ALICE}, headers=H).status_code == 200
 
 
 def test_without_a_password_reads_work_but_writes_still_need_the_header(client):
@@ -326,49 +327,106 @@ def test_static_files_are_revalidated_so_an_update_is_never_half_cached(client):
     assert r.status_code == 200 and "no-cache" in r.headers["Cache-Control"]
 
 
-def test_admin_password_locks_everything_but_search_and_graph(env, no_download):
-    import base64
-    env.cfg = env.cfg.with_(webapp_password="door", webapp_admin_password="admin-pw")
-    c = create_app(env).test_client()
-    door = {"Authorization": "Basic " + base64.b64encode(b"x:door").decode()}
-    assert c.get("/api/status").status_code == 401                         # the front door is unchanged
-    assert c.get("/api/session", headers=door).get_json() == {"role": "viewer", "admin_protected": True}
-    for ok in ("/", "/static/js/main.js", "/api/status", "/api/users", "/api/entries", "/api/graph/snipes"):
-        assert c.get(ok, headers=door).status_code != 403, ok
-    locked = ("/api/special", "/api/dns", "/api/database.sqlite", "/api/season-report.html", "/api/analysis",
-              "/api/entries?review=1", "/api/entries?pending=1", "/api/maintenance/tasks")
-    for url in locked:
-        assert c.get(url, headers=door).status_code == 403, url
-    assert c.post("/api/dns", json={"user_id": ALICE}, headers={**door, **H}).status_code == 403
-    # wrong password, then right one: a cookie unlocks the rest
-    assert c.post("/api/admin-login", json={"password": "nope"}, headers={**door, **H}).status_code == 401
-    assert c.post("/api/admin-login", json={"password": "admin-pw"}, headers={**door, **H}).status_code == 200
-    assert c.get("/api/session", headers=door).get_json()["role"] == "admin"
-    for url in ("/api/special", "/api/dns", "/api/maintenance/tasks"):
-        assert c.get(url, headers=door).status_code == 200, url
-    assert c.post("/api/admin-logout", headers={**door, **H}).status_code == 200
-    assert c.get("/api/special", headers=door).status_code == 403
+PASSWORDS = dict(webapp_viewer_password="view-pw", webapp_reviewer_password="review-pw", webapp_admin_password="admin-pw")
 
 
-def test_admin_cookie_expires_and_dies_with_the_password(env):
+def login_as(env, password):
     from snipesbot.web import auth
-    tok = auth._token("pw", 2_000_000_000)
-    assert auth.valid_admin_cookie("pw", tok, now=1_900_000_000)
-    assert not auth.valid_admin_cookie("pw", tok, now=2_000_000_001)       # expired
-    assert not auth.valid_admin_cookie("other", tok, now=1_900_000_000)    # password changed
-    assert not auth.valid_admin_cookie("pw", "garbage") and not auth.valid_admin_cookie("pw", None)
+    auth._fails.clear()
+    c = create_app(env).test_client()
+    assert c.post("/api/login", json={"password": password}, headers=H).status_code == 200
+    return c
 
 
-def test_admin_login_is_rate_limited(env, no_download):
+def test_each_password_gets_its_own_role(env, no_download):
+    env.cfg = env.cfg.with_(**PASSWORDS)
+    for pw, role in (("view-pw", "viewer"), ("review-pw", "reviewer"), ("admin-pw", "admin")):
+        assert login_as(env, pw).get("/api/session").get_json() == {"role": role, "login_required": True}
+    c = create_app(env).test_client()
+    assert c.get("/api/session").status_code == 401
+
+
+def test_the_highest_matching_role_wins_when_passwords_are_shared(env, no_download):
+    env.cfg = env.cfg.with_(webapp_viewer_password="same", webapp_admin_password="same")
+    assert login_as(env, "same").get("/api/session").get_json()["role"] == "admin"
+
+
+def test_a_role_without_a_password_cannot_be_logged_into(env, no_download):
+    env.cfg = env.cfg.with_(webapp_admin_password="admin-pw")
+    c = create_app(env).test_client()
+    assert c.post("/api/login", json={"password": ""}, headers=H).status_code == 401
+
+
+def test_viewer_is_read_only(env, no_download):
+    env.cfg = env.cfg.with_(**PASSWORDS)
+    c = login_as(env, "view-pw")
+    for ok in ("/", "/api/status", "/api/users", "/api/entries", "/api/entries?review=1", "/api/entries?manual=1",
+               "/api/graph/snipes", "/api/analysis", "/api/analysis/logic", "/api/matrix/coded", "/api/matrix/manual",
+               "/api/matrix/true", "/api/season-report.html", "/api/database.sqlite"):
+        assert c.get(ok).status_code not in (401, 403), ok
+    for locked in ("/api/special", "/api/dns", "/api/log", "/api/export.xlsx", "/api/adjustments", "/api/compare",
+                   "/api/maintenance/tasks"):
+        assert c.get(locked).status_code == 403, locked
+    for path in ("/api/dns", "/api/matrix/manual/cell", "/api/matrix/true/cell", "/api/adjustments",
+                 "/api/maintenance/diagnose/run"):
+        assert c.post(path, json={"user_id": ALICE}, headers=H).status_code == 403, path
+    assert c.delete(f"/api/dns/{ALICE}", headers=H).status_code == 403
+    assert c.get("/api/matrix/true").get_json()["editable"] is False
+    assert c.get("/api/matrix/manual").get_json()["editable"] is False
+
+
+def test_reviewer_does_everything_except_the_scripts(env, no_download):
+    env.cfg = env.cfg.with_(**PASSWORDS)
+    c = login_as(env, "review-pw")
+    for url in ("/api/special", "/api/dns", "/api/log", "/api/adjustments", "/api/compare", "/api/entries?review=1",
+                "/api/matrix/true", "/api/database.sqlite"):
+        assert c.get(url).status_code == 200, url
+    assert c.post("/api/dns", json={"user_id": ALICE}, headers=H).status_code == 200
+    assert c.post("/api/adjustments", json={"user_id": ALICE, "adjustment": 1}, headers=H).status_code == 200
+    assert c.post("/api/matrix/manual/cell", json={"sniper": ALICE, "victim": BOB, "value": 2}, headers=H).status_code == 200
+    assert c.get("/api/matrix/true").get_json()["editable"] is True
+    assert c.get("/api/maintenance/tasks").status_code == 403
+    assert c.post("/api/maintenance/diagnose/run", json={}, headers=H).status_code == 403
+
+
+def test_admin_gets_the_maintenance_scripts_too(env, no_download):
+    env.cfg = env.cfg.with_(**PASSWORDS)
+    c = login_as(env, "admin-pw")
+    assert c.get("/api/maintenance/tasks").status_code == 200
+    assert c.get("/api/special").status_code == 200
+
+
+def test_logging_out_ends_the_session(env, no_download):
+    env.cfg = env.cfg.with_(**PASSWORDS)
+    c = login_as(env, "admin-pw")
+    assert c.post("/api/logout", headers=H).status_code == 200
+    assert c.get("/api/status").status_code == 401
+
+
+def test_session_cookie_expires_and_dies_with_its_password(env):
+    from snipesbot.web import auth
+    cfg = env.cfg.with_(**PASSWORDS)
+    tok = auth.make_token("reviewer", "review-pw", 2_000_000_000)
+    assert auth.role_from_cookie(cfg, tok, now=1_900_000_000) == "reviewer"
+    assert auth.role_from_cookie(cfg, tok, now=2_000_000_001) is None                      # expired
+    assert auth.role_from_cookie(cfg.with_(webapp_reviewer_password="new"), tok, now=1_900_000_000) is None   # password changed
+    forged = tok.replace("reviewer", "admin", 1)                                           # can't promote yourself
+    assert auth.role_from_cookie(cfg, forged, now=1_900_000_000) is None
+    assert auth.role_from_cookie(cfg, "garbage") is None and auth.role_from_cookie(cfg, None) is None
+
+
+def test_login_is_rate_limited(env, no_download):
     from snipesbot.web import auth
     auth._fails.clear()
     env.cfg = env.cfg.with_(webapp_admin_password="admin-pw")
     c = create_app(env).test_client()
-    codes = [c.post("/api/admin-login", json={"password": "x"}, headers=H).status_code for _ in range(7)]
+    codes = [c.post("/api/login", json={"password": "x"}, headers=H).status_code for _ in range(7)]
     assert codes == [401] * 5 + [429] * 2
     auth._fails.clear()
 
 
-def test_without_an_admin_password_nothing_changes(client):
-    assert client.get("/api/session").get_json() == {"role": "admin", "admin_protected": False}
+def test_without_any_passwords_nothing_changes(client):
+    assert client.get("/api/session").get_json() == {"role": "admin", "login_required": False}
     assert client.get("/api/special").status_code == 200
+    assert client.get("/api/maintenance/tasks").status_code == 200
+    assert client.get("/login").status_code == 302                       # nothing to log into

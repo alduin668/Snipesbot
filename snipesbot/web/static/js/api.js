@@ -7,6 +7,7 @@ export async function api(path, { method = 'GET', body } = {}) {
     init.body = JSON.stringify(body);
   }
   const res = await fetch('/api' + path, init);
+  if (res.status === 401 && path !== '/login') { location.href = '/login'; return new Promise(() => {}); }   // session ended
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
   return data;

@@ -336,3 +336,15 @@ tr.no-points td { color: #8d8d8d; font-style: italic; }
     .graph-tip[hidden] { display: none; }
     .graph-tip-title { color: #e6e6f0; font-weight: 700; }
     .graph-legend { position: absolute; left: 10px; bottom: 8px; right: 10px; font-size: 0.75rem; color: #777; pointer-events: none; }
+
+/* --- login page and the role badge in the header --------------------------------------------- */
+.login-page { display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+.login-card { width: min(360px, 92vw); }
+.login-card form { display: flex; gap: 8px; margin-top: 12px; }
+.login-card input {
+  flex: 1; min-width: 0; background: #111; border: 1px solid #333; color: #eee; border-radius: 5px; padding: 8px 10px;
+}
+.login-msg { color: #ff8a80; font-size: 0.85rem; min-height: 1.2em; margin-top: 8px; }
+.role-pill { color: #9fc7ff; font-size: 0.8rem; background: #1a2e46; border: 1px solid #2b4a70; border-radius: 12px; padding: 2px 12px; }
+.role-pill[hidden], #logout[hidden] { display: none; }
+.matrix-table td.big-number { font-size: 1.1rem; font-weight: 700; color: #ffd54f; }

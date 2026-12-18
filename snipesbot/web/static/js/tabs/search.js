@@ -50,7 +50,7 @@ export function mount(panel) {
       count.textContent = `${data.total} match${data.total === 1 ? '' : 'es'}`;
       return data;
     },
-    // Without the admin password the cards are read-only: no sniped chips or state buttons.
+    // Viewers get read-only cards: no sniped chips or state buttons.
     renderItem: (entry, ctx) => createEntryCard(entry, {
       layout: ctx.focus ? 'focus' : 'stack', onChange: (u) => ctx.replace(u),
       controls: document.body.dataset.role === 'viewer' ? () => el('div') : null,

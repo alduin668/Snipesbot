@@ -8,7 +8,7 @@ so you can roll back by checking out the old code.
 1. **Back up** `data/` (`cp -r data data.bak`).
 2. Stop the bot and webapp.
 3. Update the code and `pip install -r requirements.txt`.
-4. Add `WEBAPP_PASSWORD` to `.env` (or keep `WEBAPP_HOST=127.0.0.1` and tunnel in).
+4. Add `WEBAPP_ADMIN_PASSWORD` (and, if you want them, `WEBAPP_REVIEWER_PASSWORD` / `WEBAPP_VIEWER_PASSWORD`) to `.env` (or keep `WEBAPP_HOST=127.0.0.1` and tunnel in).
    Remove `XLSX_PATH` if set; it's no longer used.
 5. In the Slack app config, subscribe the bot to the **`reaction_removed`** event.
 6. Import: `python -m snipesbot migrate`
@@ -78,7 +78,7 @@ them, gives an identical leaderboard to the old code's own.
 
 **Security**
 * The webapp binds to `127.0.0.1` by default and refuses to start exposed
-  without `WEBAPP_PASSWORD`. Every write needs an `X-Requested-With` header
+  without a web password. Every write needs an `X-Requested-With` header
   (CSRF). The file proxy only serves files that were archived. All Slack text
   is escaped in the UI.
 

@@ -30,9 +30,13 @@ python app.py                   # the Slack bot
 python webapp.py                # the admin UI  →  http://127.0.0.1:8420
 ```
 
-The webapp binds to loopback by default. To expose it, set `WEBAPP_PASSWORD`
-(HTTP Basic, any username) and `WEBAPP_HOST`; it refuses to start exposed
-without a password. Systemd units are in `deploy/`.
+The webapp binds to loopback by default. To expose it, set at least
+`WEBAPP_ADMIN_PASSWORD` and `WEBAPP_HOST`; it refuses to start exposed without a
+password. There is one login page and the password decides the role: **viewer**
+(`WEBAPP_VIEWER_PASSWORD`: Search, Analysis, Matrix, Graph read-only, the season
+recap and the database download), **reviewer** (`WEBAPP_REVIEWER_PASSWORD`: everything
+except Maintenance) and **admin** (`WEBAPP_ADMIN_PASSWORD`: everything, including the
+Maintenance scripts). Systemd units are in `deploy/`.
 
 Slack app requirements are unchanged: Socket Mode, the bot scopes the old
 version used (`channels:history`, `reactions:read/write`, `files:read`,

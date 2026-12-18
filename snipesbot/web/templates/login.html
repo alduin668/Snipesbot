@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SnipesBot · log in</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="login-page">
+  <main class="card login-card">
+    <h1>🎯 SnipesBot</h1>
+    <p class="caption">Enter your password. It decides what you can see: viewers look around, reviewers check the snipes, admins run the scripts.</p>
+    <form id="login-form">
+      <input type="password" id="login-pw" placeholder="Password" autocomplete="current-password" autofocus required>
+      <button type="submit" class="btn primary">Log in</button>
+    </form>
+    <div id="login-msg" class="login-msg" role="alert"></div>
+  </main>
+  <script type="module" src="{{ url_for('static', filename='js/login.js') }}"></script>
+</body>
+</html>

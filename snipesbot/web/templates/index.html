@@ -11,11 +11,10 @@
     <h1>🎯 SnipesBot</h1>
     <div class="meta-row">
       <div id="meta">loading…</div>
-      <button type="button" id="admin-toggle" class="btn" hidden>🔑 Unlock admin</button>
-      <form id="admin-form" hidden>
-        <input type="password" id="admin-pw" placeholder="Admin password" autocomplete="current-password">
-        <button type="submit" class="btn primary">Unlock</button> <span id="admin-msg"></span>
-      </form>
+      <a class="btn-link" href="/api/season-report.html" target="_blank" rel="noopener">🏁 Recap</a>
+      <a class="btn-link" href="/api/database.sqlite">⬇ Database</a>
+      <span id="role-pill" class="role-pill" hidden></span>
+      <button type="button" id="logout" class="btn" hidden>Log out</button>
       <button type="button" id="activity" class="activity" hidden title="Open Maintenance">
         <span class="spinner" aria-hidden="true"></span><span class="activity-text"></span>
       </button>

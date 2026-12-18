@@ -6,6 +6,11 @@ const CAPTIONS = {
   manual: 'Editable — your own corrections on top of the coded matrix. Positive = a snipe the bot missed; negative = correcting an over-count. Never touched by sync.',
   true: 'Editable live — Coded + Manual combined. Edit any cell, a person’s Adjustment, or their Score (the big number): totals and scores update as you go. Editing a cell saves the difference to the Manual matrix; editing a Score saves the Adjustment needed to reach it.',
 };
+const READONLY_CAPTIONS = {
+  coded: CAPTIONS.coded,
+  manual: 'Read-only — the hand corrections layered on top of the coded matrix. Positive = a snipe the bot missed; negative = an over-count that was corrected.',
+  true: 'Read-only — Coded + Manual combined: the official scores. Rows are the sniper, columns are the victim; Score = Snipes − Sniped + Adjustment.',
+};
 const VIEWS = ['coded', 'manual', 'true'];
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -51,9 +56,11 @@ export function mount(panel) {
   }
 
   async function load() {
-    caption.textContent = CAPTIONS[view];
+    const readOnlyRole = document.body.dataset.role === 'viewer';
+    caption.textContent = (readOnlyRole ? READONLY_CAPTIONS : CAPTIONS)[view];
     render(wrap, 'Loading…');
     const d = await api(`/matrix/${view}`);
+    caption.textContent = (d.editable ? CAPTIONS : READONLY_CAPTIONS)[view];
     if (!d.users.length) { render(wrap, empty('No one on the roster yet.')); return; }
     const full = view === 'true';
     render(wrap, html`
@@ -69,9 +76,12 @@ export function mount(panel) {
               : html`<td>${n || ''}</td>`;
           })}
           ${full ? html`<td class="row-total" data-ct="${row.id}">${d.col_totals[row.id] || 0}</td>
-            <td><input type="text" inputmode="decimal" class="cell-input adj-input" data-user="${row.id}" value="${d.adjustments[row.id] || 0}"></td>
-            <td><input type="text" inputmode="decimal" class="cell-input score-input big-number" data-user="${row.id}"
-              value="${round2((d.row_totals[row.id] || 0) - (d.col_totals[row.id] || 0) + (d.adjustments[row.id] || 0))}"></td>` : ''}
+            ${d.editable
+              ? html`<td><input type="text" inputmode="decimal" class="cell-input adj-input" data-user="${row.id}" value="${d.adjustments[row.id] || 0}"></td>
+                <td><input type="text" inputmode="decimal" class="cell-input score-input big-number" data-user="${row.id}"
+                  value="${round2((d.row_totals[row.id] || 0) - (d.col_totals[row.id] || 0) + (d.adjustments[row.id] || 0))}"></td>`
+              : html`<td>${d.adjustments[row.id] || ''}</td>
+                <td class="big-number">${round2((d.row_totals[row.id] || 0) - (d.col_totals[row.id] || 0) + (d.adjustments[row.id] || 0))}</td>`}` : ''}
         </tr>`)}</tbody>
         <tfoot><tr><td>Sniped (total)</td><td></td>${d.users.map((u) => html`<td class="row-total" data-ct="${u.id}">${d.col_totals[u.id] || 0}</td>`)}
           ${full ? html`<td></td><td></td><td></td>` : ''}</tr></tfoot>
