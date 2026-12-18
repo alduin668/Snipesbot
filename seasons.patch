@@ -1,0 +1,2463 @@
+diff --git a/notes/README.md b/notes/README.md
+index 7b506e2..c679e08 100644
+--- a/notes/README.md
++++ b/notes/README.md
+@@ -103,6 +103,29 @@ the webapp) is locked: edits and sync never change it. Zeke's reactions:
+ | 🫆          | send to the **Special** tab                            |
+ | ⭐           | notable (Zeke's star, or 3+ other people's; removable) |
+ 
++## Seasons
++
++A season is a folder: its own SQLite database, its own photos, its own reports.
++
++```
++data/
++  seasons.json                  registry: every season, its dates, its folder, which one is active
++  snipesbot.db, archive/, ...   the first season; it stays exactly where it is ("path": "")
++  seasons/2027-spring/          later seasons: snipesbot.db, archive/files/, reports/
++```
++
++- **Start one:** Maintenance → Seasons (admin), or `python -m snipesbot new-season 2027-spring --start 2027-01-20`.
++  The preview lists exactly what will happen; you type the new name to confirm. It runs a final sync, saves the old
++  season's recap and `.xlsx` in its folder, closes it, creates the empty new season (names and, optionally, the Do Not
++  Snipe list are carried over) and switches. Nothing is deleted.
++- **No restart:** the webapp and the bot both watch `seasons.json` and switch databases within seconds.
++- **Start-date protection:** each season has a start date (and an end date once closed). Photos outside that window are
++  ignored, so Slack's ~90 days of old messages never leak into a fresh season.
++- **Looking back:** Search, Analysis, Matrix and Graph (and the Recap and Database links) have a Season menu for every
++  role; Search also has "All seasons". Closed seasons are opened read-only. Review, Special and Manual are current-season only.
++- **Keep a copy:** once Slack's retention window passes, an old season folder is the only copy of its photos.
++  Zip `data/seasons/<name>/` (and the original `data/` files) and keep it off the server.
++
+ ## Admin UI
+ 
+ Live Log · Review Queue · Manual Decisions · Special · Search · Do Not Snipe ·
+diff --git a/snipesbot/__main__.py b/snipesbot/__main__.py
+index 2c0c352..a011821 100644
+--- a/snipesbot/__main__.py
++++ b/snipesbot/__main__.py
+@@ -3,6 +3,9 @@ Command line entry point:  python -m snipesbot <command>
+ 
+     migrate [--from DIR] [--recover-manuals]   import the old JSON files once
+     sync [--since YYYY-MM-DD] [--full] [--repair-reactions]
++    seasons                                    list every season
++    new-season NAME --start YYYY-MM-DD [--no-dns] [--yes] [--skip-sync]
++                                               close the current season and start an empty one
+     export [PATH]                              write the .xlsx log
+     stats                                      print the leaderboard
+     relink-files DIR                           reconnect photo files found under DIR
+@@ -55,6 +58,40 @@ def cmd_sync(args) -> int:
+     return 0
+ 
+ 
++def cmd_seasons(args) -> int:
++    env = _env()
++    snap = env.snapshot()
++    for s in snap.newest_first():
++        state = "active" if s.name == snap.current.name else "closed"
++        print(f"{s.name:<18} {state:<7} {s.start.isoformat()} \u2192 {s.end.isoformat() if s.end else 'now':<10}  {s.path or '(data dir)'}")
++    return 0
++
++
++def cmd_new_season(args) -> int:
++    from .seasons import SeasonError
++    from .services import seasons as season_service
++    env = _env()
++    plan = season_service.preview(env, args.name, args.start, keep_dns=not args.no_dns)
++    for line in plan["errors"]:
++        print(f"Error: {line}", file=sys.stderr)
++    if not plan["ok"]:
++        return 1
++    for line in plan["warnings"]:
++        print(f"Warning: {line}")
++    print("This will:")
++    for i, line in enumerate(plan["steps"], 1):
++        print(f"  {i}. {line}")
++    if not args.yes and input(f"Type the new season's name ({args.name}) to go ahead: ").strip() != args.name:
++        print("Not confirmed; nothing was changed.")
++        return 1
++    try:
++        season_service.apply(env, args.name, args.start, keep_dns=not args.no_dns, skip_sync=args.skip_sync)
++    except (SeasonError, Busy) as exc:
++        print(f"Not started: {exc}", file=sys.stderr)
++        return 1
++    return 0
++
++
+ def cmd_export(args) -> int:
+     env = _env()
+     n = exports.write_xlsx(env, args.path)
+@@ -127,6 +164,15 @@ def build_parser() -> argparse.ArgumentParser:
+     s.add_argument("--repair-reactions", action="store_true", help="verify every reaction on Slack")
+     s.set_defaults(func=cmd_sync)
+ 
++    sub.add_parser("seasons", help="list every season").set_defaults(func=cmd_seasons)
++    ns = sub.add_parser("new-season", help="close the current season and start an empty one")
++    ns.add_argument("name", help="e.g. 2027-spring")
++    ns.add_argument("--start", required=True, help="the new season's first day (YYYY-MM-DD)")
++    ns.add_argument("--no-dns", action="store_true", help="start with an empty Do Not Snipe list")
++    ns.add_argument("--yes", action="store_true", help="don't ask for confirmation")
++    ns.add_argument("--skip-sync", action="store_true", help="don't run the final sync first (e.g. Slack is unreachable)")
++    ns.set_defaults(func=cmd_new_season)
++
+     e = sub.add_parser("export", help="write the .xlsx log")
+     e.add_argument("path", nargs="?", default="snipes_log.xlsx")
+     e.set_defaults(func=cmd_export)
+diff --git a/snipesbot/config.py b/snipesbot/config.py
+index f9b18d8..127a148 100644
+--- a/snipesbot/config.py
++++ b/snipesbot/config.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ 
+ import os
+ from dataclasses import dataclass, field, replace
+-from datetime import date, timezone, tzinfo
++from datetime import date, datetime, timezone, tzinfo
+ from pathlib import Path
+ from typing import Mapping, Optional
+ from zoneinfo import ZoneInfo
+@@ -99,14 +99,38 @@ class Config:
+ 
+     timezone_name: str = ""
+ 
++    # --- Season (filled in from data/seasons.json by Env; see seasons.py) ---
++    season_name: str = ""
++    season_dir: Optional[Path] = None   # None = data_dir itself (the original, pre-seasons layout)
++    season_end: Optional[date] = None   # set once a season is closed
++
+     # ------------------------------------------------------------------
++    @property
++    def season_root(self) -> Path:
++        """The folder holding this season's database, photos and reports."""
++        return self.season_dir or self.data_dir
++
+     @property
+     def db_path(self) -> Path:
+-        return self.data_dir / "snipesbot.db"
++        return self.season_root / "snipesbot.db"
+ 
+     @property
+     def archive_files_dir(self) -> Path:
+-        return self.data_dir / "archive" / "files"
++        return self.season_root / "archive" / "files"
++
++    @property
++    def reports_dir(self) -> Path:
++        return self.season_root / "reports"
++
++    def season_accepts(self, ts) -> bool:
++        """Whether a message posted at Slack timestamp `ts` belongs in this season: not before
++        its start date, and not after its end date once it has been closed. This is what keeps
++        Slack's ~90 days of last season's photos (and offseason photos) out of a new season."""
++        try:
++            posted = datetime.fromtimestamp(float(ts), self.tz).date()
++        except (TypeError, ValueError, OverflowError, OSError):
++            return True
++        return posted >= self.season_start and (self.season_end is None or posted <= self.season_end)
+ 
+     @property
+     def tz(self) -> tzinfo:
+diff --git a/snipesbot/db.py b/snipesbot/db.py
+index 2fc4431..5263ab4 100644
+--- a/snipesbot/db.py
++++ b/snipesbot/db.py
+@@ -100,23 +100,36 @@ SCHEMA_VERSION = len(_MIGRATIONS)
+ 
+ 
+ class Database:
+-    def __init__(self, path):
++    def __init__(self, path, *, readonly: bool = False):
++        """`readonly=True` opens an existing file that nothing can write to (a closed season):
++        no WAL switch, no migration, and SQLite itself refuses every write."""
+         self.path = str(path) if str(path) == ":memory:" else str(Path(path).resolve())
+-        if self.path != ":memory:":
++        self.readonly = readonly
++        if readonly:
++            if self.path == ":memory:" or not Path(self.path).exists():
++                raise FileNotFoundError(f"no database at {self.path}")
++        elif self.path != ":memory:":
+             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+         self._local = threading.local()
+-        self._migrate()
++        if not readonly:
++            self._migrate()
+ 
+     # -- connections -----------------------------------------------------
+     def conn(self) -> sqlite3.Connection:
+         c = getattr(self._local, "conn", None)
+         if c is None:
+-            c = sqlite3.connect(self.path, timeout=30, isolation_level=None)  # autocommit; we BEGIN ourselves
+-            c.row_factory = sqlite3.Row
+-            c.execute("PRAGMA journal_mode=WAL")
+-            c.execute("PRAGMA synchronous=NORMAL")
+-            c.execute("PRAGMA busy_timeout=30000")
+-            c.execute("PRAGMA foreign_keys=ON")
++            if self.readonly:
++                c = sqlite3.connect(f"{Path(self.path).as_uri()}?mode=ro", uri=True, timeout=30, isolation_level=None)
++                c.row_factory = sqlite3.Row
++                c.execute("PRAGMA busy_timeout=30000")
++                c.execute("PRAGMA query_only=ON")
++            else:
++                c = sqlite3.connect(self.path, timeout=30, isolation_level=None)  # autocommit; we BEGIN ourselves
++                c.row_factory = sqlite3.Row
++                c.execute("PRAGMA journal_mode=WAL")
++                c.execute("PRAGMA synchronous=NORMAL")
++                c.execute("PRAGMA busy_timeout=30000")
++                c.execute("PRAGMA foreign_keys=ON")
+             self._local.conn = c
+             self._local.depth = 0
+         return c
+@@ -174,5 +187,25 @@ class Database:
+             self._local.conn = None
+ 
+ 
++def fold(path) -> bool:
++    """Fold a database's write-ahead log into the main file and leave it as one plain file
++    (`journal_mode=DELETE`), so a closed season is a single file you can copy or send.
++    Best effort: returns False (and changes nothing) while another process still has it open."""
++    path = Path(path)
++    if not path.exists():
++        return False
++    try:
++        c = sqlite3.connect(str(path), timeout=5, isolation_level=None)
++        try:
++            c.execute("PRAGMA busy_timeout=5000")
++            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++            mode = c.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
++        finally:
++            c.close()
++    except sqlite3.Error:
++        return False
++    return str(mode).lower() == "delete"
++
++
+ def _split(script: str) -> list:
+     return [s.strip() for s in script.split(";") if s.strip()]
+diff --git a/snipesbot/env.py b/snipesbot/env.py
+index 8b51d16..8bcba36 100644
+--- a/snipesbot/env.py
++++ b/snipesbot/env.py
+@@ -2,31 +2,156 @@
+ `Env` is what every service receives: configuration, the store, and a Slack
+ client. Passing it explicitly (instead of module-level globals) is what makes
+ the services testable with a fake Slack client and a temp database.
++
++It is also where seasons are switched. `env.cfg` and `env.store` always describe the
++*active* season; when somebody starts a new one (see seasons.py), `refresh_season()` opens
++the new season's database and swaps both in place, so the bot and the webapp follow
++without a restart. `season_view(name)` hands out a read-only Env for a closed season.
+ """
+ from __future__ import annotations
+ 
+ import logging
++import threading
++import time
+ from dataclasses import dataclass, field
+ from typing import Any, Optional
+ 
++from . import seasons
+ from .config import Config
++from .db import fold
+ from .store import Store
+ 
+ log = logging.getLogger("snipesbot")
+ 
++SEASON_CHECK_SECONDS = 2.0      # at most one stat() of seasons.json per this many seconds, per Env
++_KEEP_RETIRED = 4               # old stores kept (not closed under another thread's feet) after a switch
++
+ 
+ @dataclass
+ class Env:
+     cfg: Config
+     store: Store
+     slack: Any = None                      # slack_sdk.WebClient (or a test double)
++    read_only: bool = False                # True for a closed season opened for browsing
++    parent: Optional["Env"] = field(default=None, repr=False)      # the live Env a read-only view came from
+     _bot_user_id: Optional[str] = field(default=None, repr=False)
+     _name_misses: dict = field(default_factory=dict, repr=False)   # user id -> when a lookup last failed
++    _registry: Optional[seasons.Registry] = field(default=None, repr=False)
++    _snapshot: Optional[seasons.Snapshot] = field(default=None, repr=False)
++    _stamp: Any = field(default=None, repr=False)
++    _last_check: float = field(default=0.0, repr=False)
++    _season_lock: Any = field(default_factory=threading.RLock, repr=False)
++    _retired: list = field(default_factory=list, repr=False)
++    _views: dict = field(default_factory=dict, repr=False)
+ 
+     @classmethod
+     def create(cls, cfg: Config, slack: Any = None) -> "Env":
+-        return cls(cfg=cfg, store=Store.open(cfg), slack=slack)
++        registry = seasons.Registry(cfg.data_dir)
++        snap = registry.snapshot(cfg)
++        cfg = seasons.apply_to_cfg(cfg, snap.current)
++        env = cls(cfg=cfg, store=Store.open(cfg), slack=slack)
++        env._registry, env._snapshot, env._stamp = registry, snap, registry.stamp()
++        return env
++
++    # ------------------------------------------------------------------ seasons
++    @property
++    def registry(self) -> seasons.Registry:
++        if self._registry is None:
++            self._registry = seasons.Registry(self.cfg.data_dir)
++        return self._registry
++
++    def snapshot(self) -> seasons.Snapshot:
++        """The season registry as it is on disk right now."""
++        base = self.parent or self
++        return base.registry.snapshot(base.cfg)
++
++    def refresh_season(self, force: bool = False) -> bool:
++        """Follow `seasons.json`: if another process (or this one) made a different season active,
++        open its database and switch. Cheap enough to call on every request or Slack event: it
++        stats one file, at most every couple of seconds. True if the active season changed."""
++        if self.read_only:
++            return False
++        now = time.monotonic()
++        if not force and now - self._last_check < SEASON_CHECK_SECONDS:
++            return False
++        self._last_check = now
++        registry = self.registry
++        stamp = registry.stamp()
++        if not force and stamp == self._stamp:
++            return False
++        with self._season_lock:
++            try:
++                snap = registry.snapshot(self.cfg)
++            except seasons.SeasonError as exc:
++                log.warning("ignoring an unreadable season registry: %s", exc)
++                self._stamp = stamp
++                return False
++            if snap.synthetic and self._snapshot is not None and not self._snapshot.synthetic:
++                return False                       # the file vanished; keep what we have rather than jump back
++            self._stamp, self._snapshot = stamp, snap
++            new_cfg = seasons.apply_to_cfg(self.cfg, snap.current)
++            if new_cfg.season_root == self.cfg.season_root:
++                moved = (new_cfg.season_name, new_cfg.season_start, new_cfg.season_end) != (
++                    self.cfg.season_name, self.cfg.season_start, self.cfg.season_end)
++                self.cfg = new_cfg                  # same database; just a new name or new dates
++                return moved
++            new_store = Store.open(new_cfg)
++            self._retired.append(self.store)
++            for old in self._retired[:-_KEEP_RETIRED]:
++                _close(old)
++            del self._retired[:-_KEEP_RETIRED]
++            old_name = self.cfg.season_name
++            self.cfg, self.store = new_cfg, new_store
++            self._views.clear()
++            self._name_misses.clear()
++            log.info("switched season: %s -> %s (%s)", old_name, snap.current.name, new_cfg.season_root)
++            return True
+ 
++    def season_view(self, name: str) -> "Env":
++        """A read-only Env for the season called `name` (the live Env itself if that is the active one).
++        Raises KeyError if there is no such season, FileNotFoundError if its database is gone."""
++        base = self.parent or self
++        base.refresh_season()
++        if name == base.cfg.season_name:
++            return base
++        snap = base.snapshot()
++        season = snap.get(name)                                  # KeyError
++        if name == snap.current.name:
++            base.refresh_season(force=True)
++            return base
++        key = (season.name, season.path, season.start, season.end, season.closed)
++        with base._season_lock:
++            cached = base._views.get(season.name)
++            if cached and cached[0] == key:
++                return cached[1]
++            cfg = seasons.apply_to_cfg(base.cfg, season)
++            wal = cfg.db_path.with_name(cfg.db_path.name + "-wal")
++            if wal.exists():
++                fold(cfg.db_path)                                 # best effort: one file, once nobody writes it
++            view = Env(cfg=cfg, store=Store.open(cfg, readonly=True), slack=None, read_only=True, parent=base)
++            base._views[season.name] = (key, view)
++            return view
++
++    def all_seasons(self) -> list:
++        """[(Season, Env)] newest first: the live Env for the active season, read-only views for the
++        rest. A season whose files have gone missing is skipped (and logged) instead of failing the rest."""
++        base = self.parent or self
++        out = []
++        for season in base.snapshot().newest_first():
++            try:
++                out.append((season, base.season_view(season.name)))
++            except (KeyError, FileNotFoundError) as exc:
++                log.warning("season %s is unavailable: %s", season.name, exc)
++        return out
++
++    def close_connections(self) -> None:
++        """Close this thread's database connections (the live store, any store just switched away
++        from, and any season view). Each request and job thread calls this when it finishes."""
++        base = self.parent or self
++        for store in [base.store, *base._retired, *(v[1].store for v in list(base._views.values()))]:
++            _close(store)
++
++    # ------------------------------------------------------------------ slack
+     def bot_user_id(self) -> Optional[str]:
+         if self._bot_user_id is None and self.slack is not None:
+             try:
+@@ -36,6 +161,8 @@ class Env:
+         return self._bot_user_id
+ 
+     def workspace_url(self) -> Optional[str]:
++        if self.read_only and self.parent is not None:
++            return self.parent.workspace_url()                  # a closed season can't (and needn't) save it
+         url = self.store.settings.get("workspace_url")
+         if not url and self.slack is not None:
+             try:
+@@ -52,3 +179,10 @@ class Env:
+         if not base:
+             return ""
+         return f"{base.rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
++
++
++def _close(store: Store) -> None:
++    try:
++        store.db.close()
++    except Exception:  # noqa: BLE001 - closing is best effort
++        pass
+diff --git a/snipesbot/seasons.py b/snipesbot/seasons.py
+new file mode 100644
+index 0000000..d1ceba1
+--- /dev/null
++++ b/snipesbot/seasons.py
+@@ -0,0 +1,209 @@
++"""
++Seasons.
++
++A season is a folder: its own SQLite database, its own photos, its own reports.
++
++    data/
++      seasons.json                  registry: every season, its dates, its folder, which one is active
++      snipesbot.db, archive/, ...   the first season, left exactly where it always was ("path": "")
++      seasons/
++        2027-spring/                every later season gets its own folder
++          snipesbot.db, archive/files/, reports/
++
++The registry is the only thing the two long-running programs (the Slack bot and the webapp) have to
++agree on. Whoever starts a new season rewrites it atomically; both programs notice the change within
++a few seconds (see `Env.refresh_season`) and switch databases without a restart.
++
++Before the first season is ever started there is no `seasons.json`, and none is needed: the one season
++is described by `SEASON_START_DATE` and lives where it always did. The file is first written when the
++second season is started, at which point the original season is recorded in it with its old path.
++
++Nothing here touches a database; this module is only names, dates and one small JSON file.
++"""
++from __future__ import annotations
++
++import json
++import os
++import re
++import time
++from dataclasses import dataclass, replace
++from datetime import date
++from pathlib import Path
++from typing import Optional
++
++REGISTRY_FILE = "seasons.json"
++SEASONS_DIR = "seasons"
++FORMAT_VERSION = 1
++
++_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
++RESERVED_NAMES = frozenset({"all", "current", "active"})     # words the UI and API already use
++
++
++class SeasonError(ValueError):
++    """A season name/date that can't be used, or a registry file that can't be read."""
++
++
++def default_name(start: date) -> str:
++    """'2026-fall' for a season that starts in autumn 2026, and so on."""
++    label = "fall" if start.month >= 8 else "spring" if start.month <= 5 else "summer"
++    return f"{start.year}-{label}"
++
++
++def check_name(name: str) -> str:
++    name = (name or "").strip()
++    if not _NAME_RE.match(name):
++        raise SeasonError("A season name may use letters, digits, '-' and '_' (up to 40 characters), "
++                          "for example 2027-spring.")
++    if name.lower() in RESERVED_NAMES:
++        raise SeasonError(f"'{name}' is reserved; choose another name.")
++    return name
++
++
++def parse_day(value, what: str = "date") -> date:
++    try:
++        return value if isinstance(value, date) else date.fromisoformat(str(value).strip())
++    except ValueError as exc:
++        raise SeasonError(f"The {what} must look like YYYY-MM-DD.") from exc
++
++
++@dataclass(frozen=True)
++class Season:
++    name: str
++    start: date
++    path: str = ""                      # relative to the data directory; "" = the data directory itself
++    end: Optional[date] = None          # set when the season is closed
++    closed: bool = False
++    created_at: float = 0.0
++    closed_at: Optional[float] = None
++
++    def to_dict(self) -> dict:
++        return {"name": self.name, "start": self.start.isoformat(), "end": self.end.isoformat() if self.end else None,
++                "path": self.path, "closed": self.closed, "created_at": self.created_at, "closed_at": self.closed_at}
++
++    @classmethod
++    def from_dict(cls, d: dict) -> "Season":
++        try:
++            path = str(d.get("path") or "")
++            parts = Path(path).parts
++            if Path(path).is_absolute() or ".." in parts:
++                raise SeasonError(f"Season '{d.get('name')}' has an unsafe folder: {path!r}")
++            return cls(name=check_name(d["name"]), start=parse_day(d["start"], "start date"),
++                       end=parse_day(d["end"], "end date") if d.get("end") else None, path=path,
++                       closed=bool(d.get("closed")), created_at=float(d.get("created_at") or 0),
++                       closed_at=float(d["closed_at"]) if d.get("closed_at") else None)
++        except (KeyError, TypeError, ValueError) as exc:
++            if isinstance(exc, SeasonError):
++                raise
++            raise SeasonError(f"A season in {REGISTRY_FILE} is incomplete: {exc}") from exc
++
++    @property
++    def label(self) -> str:
++        return self.name
++
++
++@dataclass(frozen=True)
++class Snapshot:
++    """The registry as of one read."""
++    seasons: tuple
++    active: str
++    revision: int = 0
++    synthetic: bool = False             # True when there is no seasons.json yet (the original single season)
++
++    @property
++    def current(self) -> Season:
++        return self.get(self.active)
++
++    def get(self, name: str) -> Season:
++        for s in self.seasons:
++            if s.name == name:
++                return s
++        raise KeyError(name)
++
++    def has(self, name: str) -> bool:
++        return any(s.name.lower() == (name or "").lower() for s in self.seasons)
++
++    def newest_first(self) -> list:
++        return sorted(self.seasons, key=lambda s: (s.start, s.created_at), reverse=True)
++
++    def after_starting(self, new: Season, *, closing_end: date, now: Optional[float] = None) -> "Snapshot":
++        """This registry with the active season closed on `closing_end` and `new` made active."""
++        now = time.time() if now is None else now
++        closed = replace(self.current, closed=True, end=closing_end, closed_at=now)
++        others = tuple(s for s in self.seasons if s.name != self.active)
++        return Snapshot(seasons=others + (closed, new), active=new.name, revision=self.revision + 1)
++
++    def to_json(self) -> str:
++        return json.dumps({"version": FORMAT_VERSION, "revision": self.revision, "active": self.active,
++                           "seasons": [s.to_dict() for s in self.seasons]}, indent=2) + "\n"
++
++
++class Registry:
++    """`data/seasons.json`: read it cheaply, rewrite it atomically."""
++
++    def __init__(self, data_dir):
++        self.data_dir = Path(data_dir)
++        self.path = self.data_dir / REGISTRY_FILE
++
++    def exists(self) -> bool:
++        return self.path.exists()
++
++    def stamp(self):
++        """Changes whenever the file does (None while it doesn't exist). One stat() call."""
++        try:
++            st = self.path.stat()
++        except OSError:
++            return None
++        return (st.st_mtime_ns, st.st_size)
++
++    def snapshot(self, cfg) -> Snapshot:
++        """The registry file if there is one; otherwise the single original season, described by
++        the configuration. Raises SeasonError if the file exists but can't be used."""
++        if not self.exists():
++            first = Season(name=cfg.season_name or default_name(cfg.season_start), start=cfg.season_start)
++            return Snapshot(seasons=(first,), active=first.name, synthetic=True)
++        try:
++            raw = json.loads(self.path.read_text(encoding="utf-8"))
++        except (OSError, ValueError) as exc:
++            raise SeasonError(f"Can't read {self.path}: {exc}") from exc
++        seasons = tuple(Season.from_dict(d) for d in raw.get("seasons") or [])
++        names = [s.name.lower() for s in seasons]
++        if not seasons or len(set(names)) != len(names):
++            raise SeasonError(f"{REGISTRY_FILE} must list at least one season, each with its own name.")
++        active = raw.get("active")
++        if active not in {s.name for s in seasons}:
++            raise SeasonError(f"{REGISTRY_FILE} names an active season ({active!r}) that isn't in its list.")
++        return Snapshot(seasons=seasons, active=active, revision=int(raw.get("revision") or 0))
++
++    def save(self, snap: Snapshot) -> None:
++        """Atomic: a reader sees the old file or the new one, never half of one."""
++        self.data_dir.mkdir(parents=True, exist_ok=True)
++        tmp = self.path.with_name(f".{REGISTRY_FILE}.{os.getpid()}.tmp")
++        with open(tmp, "w", encoding="utf-8") as f:
++            f.write(snap.to_json())
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(tmp, self.path)
++
++    def root(self, season: Season) -> Optional[Path]:
++        """The folder for `season`; None for the original season, which lives in the data dir itself."""
++        return (self.data_dir / season.path).resolve() if season.path else None
++
++
++def apply_to_cfg(cfg, season: Season):
++    """`cfg` pointed at `season`: its name, dates and folder."""
++    root = (cfg.data_dir / season.path).resolve() if season.path else None
++    return cfg.with_(season_name=season.name, season_start=season.start, season_end=season.end, season_dir=root)
++
++
++def suggest_name(snap: Snapshot, start: date) -> str:
++    """A free name for a season starting on `start` ('2027-spring', or '2027-spring-2' if taken)."""
++    base = default_name(start)
++    name, n = base, 2
++    while snap.has(name):
++        name, n = f"{base}-{n}", n + 1
++    return name
++
++
++def new_season(name: str, start: date, *, now: Optional[float] = None) -> Season:
++    return Season(name=name, start=start, path=f"{SEASONS_DIR}/{name}",
++                  created_at=time.time() if now is None else now)
+diff --git a/snipesbot/services/background.py b/snipesbot/services/background.py
+index c999a61..391d26a 100644
+--- a/snipesbot/services/background.py
++++ b/snipesbot/services/background.py
+@@ -68,6 +68,13 @@ def run_forever(env: Env, *, sleep=time.sleep, clock=time.time, max_ticks: int |
+         ticks += 1
+         sleep(NOTIFY_TICK_SECONDS)
+         now = clock()
++        try:
++            if env.refresh_season():
++                log.info("now tracking season %s; running a catch-up pass for it", env.cfg.season_name)
++                _sync_quietly(env)
++                next_sync = clock() + cfg.catchup_interval_seconds
++        except Exception as exc:  # noqa: BLE001
++            log.warning("could not switch seasons: %s", exc)
+         try:
+             notify.run_once(env, now)
+         except Exception as exc:  # noqa: BLE001
+diff --git a/snipesbot/services/context.py b/snipesbot/services/context.py
+index a6c3e17..6522ce0 100644
+--- a/snipesbot/services/context.py
++++ b/snipesbot/services/context.py
+@@ -12,8 +12,13 @@ from ..store import media_files
+ from . import people
+ 
+ 
+-def shape_message(raw: dict, names: dict) -> dict:
+-    """A raw archived message as the UI wants it (plain text; the UI escapes)."""
++def _file_url(file_id, suffix: str) -> str:
++    return f"/api/files/{file_id}{suffix}"
++
++
++def shape_message(raw: dict, names: dict, season_suffix: str = "") -> dict:
++    """A raw archived message as the UI wants it (plain text; the UI escapes).
++    `season_suffix` is '?season=NAME' for a closed season, so its photos are fetched from its own folder."""
+     return {
+         "user": people.display(raw.get("user"), names),
+         "user_id": raw.get("user"),
+@@ -21,7 +26,7 @@ def shape_message(raw: dict, names: dict) -> dict:
+         "raw": raw.get("text") or "",             # Slack's own text, for Slack's own cards
+         "ts": raw.get("ts"),
+         "files": [
+-            {"id": f.get("id"), "name": f.get("name") or "",
++            {"id": f.get("id"), "name": f.get("name") or "", "url": _file_url(f.get("id"), season_suffix),
+              "is_video": (f.get("mimetype") or "").startswith("video/")}
+             for f in media_files(raw)
+         ],
+@@ -45,14 +50,16 @@ def around(env: Env, entry: Entry, before: int | None = None, after: int | None
+     pre = env.store.archive.before(entry.channel, entry.message_ts, max(0, before))
+     post = env.store.archive.after(entry.channel, entry.message_ts, max(0, after))
+     names = _names_for(env, pre + post)
+-    return {"before": [shape_message(m, names) for m in pre],
+-            "after": [shape_message(m, names) for m in post]}
++    sfx = _season_suffix(env)
++    return {"before": [shape_message(m, names, sfx) for m in pre],
++            "after": [shape_message(m, names, sfx) for m in post]}
+ 
+ 
+ def replies(env: Env, entry: Entry) -> list:
+     raws = env.store.archive.replies(entry.channel, entry.message_ts)
+     names = _names_for(env, raws)
+-    return [shape_message(m, names) for m in raws]
++    sfx = _season_suffix(env)
++    return [shape_message(m, names, sfx) for m in raws]
+ 
+ 
+ def context_texts(env: Env, entry: Entry) -> list:
+@@ -63,5 +70,10 @@ def context_texts(env: Env, entry: Entry) -> list:
+             + env.store.archive.after(entry.channel, entry.message_ts, n)]
+ 
+ 
+-def file_ref_dict(f: FileRef) -> dict:
+-    return {"id": f.id, "name": f.name, "is_video": f.is_video}
++def _season_suffix(env: Env) -> str:
++    from urllib.parse import quote
++    return f"?season={quote(env.cfg.season_name, safe='')}" if env.read_only else ""
++
++
++def file_ref_dict(f: FileRef, season_suffix: str = "") -> dict:
++    return {"id": f.id, "name": f.name, "url": _file_url(f.id, season_suffix), "is_video": f.is_video}
+diff --git a/snipesbot/services/entries.py b/snipesbot/services/entries.py
+index 8b43cb8..d3170fa 100644
+--- a/snipesbot/services/entries.py
++++ b/snipesbot/services/entries.py
+@@ -117,6 +117,11 @@ def record_photo(env: Env, message: dict, *, source: str = "live") -> tuple:
+     refs = [FileRef.from_slack(f) for f in files]
+ 
+     existing = env.store.entries.get_by_message(channel, ts)
++    if existing is None and not env.cfg.season_accepts(ts):
++        # Posted before this season's start (Slack still holds ~90 days of the last one) or after it
++        # closed: it belongs to no entry here. A photo already tracked is refreshed regardless.
++        log.debug("ignoring %s: outside season %s", ts, env.cfg.season_name)
++        return None, False
+     if existing is not None:
+         changes = {}
+         if existing.caption != text:
+diff --git a/snipesbot/services/files.py b/snipesbot/services/files.py
+index 1817de5..c733ab1 100644
+--- a/snipesbot/services/files.py
++++ b/snipesbot/services/files.py
+@@ -91,6 +91,8 @@ def describe_locations(env: Env) -> list:
+     """Human-readable 'where is everything' lines, independent of Slack."""
+     cfg = env.cfg
+     return [
++        f"season         : {cfg.season_name or '(unnamed)'}, starting {cfg.season_start.isoformat()}"
++        + (f", ended {cfg.season_end.isoformat()}" if cfg.season_end else ""),
+         f"data directory : {cfg.data_dir.resolve()}",
+         f"database       : {cfg.db_path.resolve()}",
+         f"photo files    : {cfg.archive_files_dir.resolve()}",
+diff --git a/snipesbot/services/maintenance.py b/snipesbot/services/maintenance.py
+index b7e77b9..1757c04 100644
+--- a/snipesbot/services/maintenance.py
++++ b/snipesbot/services/maintenance.py
+@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional
+ 
+ from ..env import Env
+ from ..models import PENDING_KINDS
+-from . import files, legacy, people, season_report, selftest, sync as sync_service
++from . import files, legacy, people, season_report, selftest, seasons as season_service, sync as sync_service
+ from ..store import Busy
+ 
+ Progress = Callable[[str], None]
+@@ -37,6 +37,7 @@ class Task:
+     run: Callable[[Env, dict, Progress], Any]
+     params: tuple = ()
+     dangerous: bool = False     # asks for confirmation in the UI
++    hidden: bool = False        # runnable, but has its own UI (starting a season) instead of a generic card
+ 
+ 
+ def _date_to_ts(env: Env, value: str) -> float:
+@@ -58,7 +59,7 @@ def _refresh_names(env: Env, params: dict, progress: Progress):
+ 
+ 
+ def _season_report(env: Env, params: dict, progress: Progress):
+-    path = env.cfg.data_dir / "reports" / "season_report.html"
++    path = env.cfg.reports_dir / "season_report.html"
+     path.parent.mkdir(parents=True, exist_ok=True)
+     path.write_text(season_report.build(env, (params.get("title") or "").strip() or "Snipes season report"), encoding="utf-8")
+     progress(f"Wrote {path}")
+@@ -77,6 +78,11 @@ def _selftest_clear(env: Env, params: dict, progress: Progress):
+     progress(selftest.clear_test_batch(env))
+ 
+ 
++def _new_season(env: Env, params: dict, progress: Progress):
++    return season_service.apply(env, params.get("name", ""), params.get("start", ""), keep_dns=bool(params.get("keep_dns", True)),
++                                progress=progress, skip_sync=bool(params.get("skip_sync")))
++
++
+ def diagnose(env: Env, params: dict, progress: Progress) -> None:
+     """Where the data is, whether photos can be found, and whether Slack works.
+     The local checks come first: they need no network and no valid token."""
+@@ -142,6 +148,9 @@ TASKS: "OrderedDict[str, Task]" = OrderedDict((t.key, t) for t in (
+          "Only needed after migrating from the old JSON files.",
+          _recover, dangerous=True),
+     Task("diagnose", "Diagnose", "Checks the Slack connection, permissions, and data.", diagnose),
++    Task("new_season", "Start a new season",
++         "Closes the current season and starts an empty one. Use the Seasons section above.",
++         _new_season, hidden=True, dangerous=True),
+     Task("selftest", "Run detector self-test",
+          "Posts six synthetic photos to the channel and classifies them. Clear them afterwards.",
+          _selftest, dangerous=True),
+@@ -191,7 +200,7 @@ class JobRunner:
+             run["ok"], run["error"] = False, f"{type(exc).__name__}: {exc}"
+             run["lines"].append(f"FAILED: {run['error']}")
+         finally:
+-            self.env.store.db.close()   # this thread's connection
++            self.env.close_connections()   # this thread's connections (the season may just have changed)
+             run["finished"] = time.time()
+             run["done"] = True
+ 
+diff --git a/snipesbot/services/people.py b/snipesbot/services/people.py
+index faaccc7..0ee521f 100644
+--- a/snipesbot/services/people.py
++++ b/snipesbot/services/people.py
+@@ -94,6 +94,8 @@ def ensure_name(env: Env, user_id: str) -> str:
+     cached = env.store.names.get(user_id)
+     if cached:
+         return cached
++    if env.read_only:
++        return user_id                              # a closed season never changes; show what it has
+     if env.slack is None or time.time() - env._name_misses.get(user_id, 0) < _MISS_RETRY_SECONDS:
+         return user_id
+     try:
+@@ -111,6 +113,8 @@ def ensure_name(env: Env, user_id: str) -> str:
+ 
+ def ensure_names(env: Env, user_ids: Iterable[str], limit: int = 20) -> int:
+     """Resolve up to `limit` uncached real user ids. Returns how many were looked up."""
++    if env.read_only:
++        return 0
+     known = env.store.names.all()
+     looked = 0
+     for uid in dict.fromkeys(user_ids):
+diff --git a/snipesbot/services/seasons.py b/snipesbot/services/seasons.py
+new file mode 100644
+index 0000000..8c54f45
+--- /dev/null
++++ b/snipesbot/services/seasons.py
+@@ -0,0 +1,201 @@
++"""
++Starting a new season, and what the UI needs to show about seasons.
++
++`preview()` says, in plain words, exactly what `apply()` is about to do; `apply()` does it:
++
++    1. final sync        so the old season is complete before it closes
++    2. save the recap    reports/season_report.html and snipes_log.xlsx, inside the old season's folder
++    3. build the season  data/seasons/<name>/ with an empty database; names (and, if asked, the
++                         Do Not Snipe list) are carried over, everything else starts at zero
++    4. switch            one atomic rewrite of data/seasons.json closes the old season and activates the
++                         new one; the webapp follows at once, the bot within a few seconds
++    5. first sync        pulls in photos posted since the new start date (if that date has arrived)
++
++Nothing is deleted. Steps 1-3 change nothing the running programs depend on, so a failure there leaves
++the old season exactly as it was; step 4 is the only commit point.
++"""
++from __future__ import annotations
++
++import logging
++import os
++import time
++from datetime import date, datetime, timedelta
++from typing import Callable
++
++from .. import seasons
++from ..db import fold
++from ..env import Env
++from ..seasons import SeasonError
++from ..store import Store
++from . import exports, season_report, sync as sync_service
++
++log = logging.getLogger("snipesbot")
++Progress = Callable[[str], None]
++
++#: Settings that describe the Slack workspace or how the bot behaves, not a season's results.
++CARRIED_SETTINGS = ("workspace_url", "dm_review_enabled")
++LOCK_NAME = "season"
++
++
++def _today(env: Env) -> date:
++    return datetime.now(env.cfg.tz).date()
++
++
++def current_card(env: Env) -> dict:
++    """What the Maintenance tab's 'current season' card shows."""
++    s, cfg = env.store, env.cfg
++    snap = env.snapshot()
++    today = _today(env)
++    last = s.settings.get(sync_service.WATERMARK_KEY)
++    return {
++        "name": cfg.season_name,
++        "start": cfg.season_start.isoformat(),
++        "entries": s.entries.count(),
++        "needs_review": s.entries.count_needs_review(),
++        "last_sync": datetime.fromtimestamp(last, cfg.tz).isoformat(timespec="seconds") if last else None,
++        "folder": str(cfg.season_root),
++        "suggested_name": seasons.suggest_name(snap, today),
++        "suggested_start": today.isoformat(),
++        "retention_days": cfg.retention_days,
++        "seasons": len(snap.seasons),
++    }
++
++
++def _validate(env: Env, name: str, start_text: str):
++    """(name, start, errors). Never raises for bad input; the errors say what to fix."""
++    errors, start = [], None
++    try:
++        name = seasons.check_name(name)
++        if env.snapshot().has(name):
++            errors.append(f"A season called '{name}' already exists.")
++    except SeasonError as exc:
++        errors.append(str(exc))
++    try:
++        start = seasons.parse_day(start_text, "start date")
++        if start <= env.cfg.season_start:
++            errors.append(f"The start date must be after the current season's start ({env.cfg.season_start.isoformat()}).")
++    except SeasonError as exc:
++        errors.append(str(exc))
++    return name, start, errors
++
++
++def _closing_end(env: Env, start: date) -> date:
++    """The last day the old season counts: today, but never into the new season."""
++    return max(env.cfg.season_start, min(_today(env), start - timedelta(days=1)))
++
++
++def preview(env: Env, name: str, start_text: str, keep_dns: bool = True, skip_sync: bool = False) -> dict:
++    """{ok, errors, warnings, steps}: all plain text, nothing changed."""
++    name, start, errors = _validate(env, name, start_text)
++    out = {"ok": not errors, "errors": errors, "warnings": [], "steps": []}
++    if errors:
++        return out
++    cfg, s = env.cfg, env.store
++    today, old, end = _today(env), env.cfg.season_name, _closing_end(env, start)
++    dns, names = s.dns.list(), s.names.all()
++    stale = [e for e in s.entries.all_active() if datetime.fromtimestamp(e.posted_at, cfg.tz).date() > end]
++    queue = s.entries.count_needs_review()
++
++    if queue:
++        out["warnings"].append(f"{queue} photo(s) in {old} still need a decision. Closed seasons can't be edited, "
++                               f"so resolve them in the Review Queue first.")
++    if stale:
++        out["warnings"].append(f"{len(stale)} entr{'y' if len(stale) == 1 else 'ies'} in {old} are dated after "
++                               f"{end.isoformat()}. They stay in {old} and will also be imported into {name}.")
++    if start <= today - timedelta(days=cfg.retention_days):
++        out["warnings"].append(f"{start.isoformat()} is more than {cfg.retention_days} days ago: Slack no longer "
++                               f"has the older photos, so {name} will only get what is still there.")
++    if env.slack is None and not skip_sync:
++        out["warnings"].append("This process has no Slack connection, so the final sync cannot run.")
++
++    out["steps"] = [
++        ("Skip the final sync (you asked to); anything posted since the last sync is not in " + old + "."
++         if skip_sync else f"Run a quick final sync so {old} is complete (it does not re-check reactions, so it can't get stuck on Slack's rate limits)."),
++        f"Save {old}'s recap and .xlsx log in its folder, then close it (end date {end.isoformat()}); "
++        f"from then on it is read-only and browsable from the season menus.",
++        f"Create {name} in {cfg.data_dir / seasons.SEASONS_DIR / name}, starting {start.isoformat()}. "
++        f"Photos posted before that day, and anything after {old} closed, are ignored.",
++        (f"Carry over {len(names)} name(s) and the Do Not Snipe list ({len(dns)} people)."
++         if keep_dns else f"Carry over {len(names)} name(s); the Do Not Snipe list starts empty."),
++        "Everything else starts at zero: entries, scores, adjustments, manual matrices, the review queue and archived messages.",
++        f"Switch the website and the Slack bot to {name} (the bot follows within about 15 seconds).",
++        (f"Import photos posted since {start.isoformat()} from Slack." if start <= today
++         else f"{name} starts on {start.isoformat()}, so there is nothing to import yet; the bot picks photos up from then."),
++        f"Nothing is deleted. {old} stays at {cfg.season_root}. Once Slack's {cfg.retention_days} days pass, "
++        f"that folder is the only copy of its photos; zip it and keep a copy off the server.",
++    ]
++    return out
++
++
++def apply(env: Env, name: str, start_text: str, keep_dns: bool = True, progress: Progress = print,
++          *, skip_sync: bool = False) -> dict:
++    """Do it. Raises SeasonError (bad input) or store.Busy (another season change or sync is running)
++    before anything changes; a failure before the switch leaves the old season untouched."""
++    name, start, errors = _validate(env, name, start_text)
++    if errors:
++        raise SeasonError(" ".join(errors))
++    old_cfg, old_store = env.cfg, env.store
++    old = old_cfg.season_name
++
++    with old_store.locks.held(LOCK_NAME, ttl=3600):
++        # 1. final sync ----------------------------------------------------------------------------
++        if skip_sync:
++            progress("[season] skipping the final sync as requested")
++        elif env.slack is None:
++            raise SeasonError("No Slack connection in this process, so the final sync can't run.")
++        else:
++            progress(f"[season] final sync of {old}")
++            sync_service.run_sync(env, quick=True, progress=progress)   # raises Busy / Slack errors: nothing has changed yet
++
++        # 2. recap + spreadsheet, kept inside the old season's folder ---------------------------------
++        old_cfg.reports_dir.mkdir(parents=True, exist_ok=True)
++        recap = old_cfg.reports_dir / "season_report.html"
++        recap.write_text(season_report.build(env, f"Snipes season report \u2014 {old}"), encoding="utf-8")
++        sheet = old_cfg.reports_dir / "snipes_log.xlsx"
++        n = exports.write_xlsx(env, sheet)
++        progress(f"[season] saved the recap and a {n}-entry spreadsheet in {old_cfg.reports_dir}")
++
++        # 3. the new, empty season ----------------------------------------------------------------------
++        season = seasons.new_season(name, start)
++        new_cfg = seasons.apply_to_cfg(old_cfg, season)
++        root = new_cfg.season_root
++        if root.exists():                                     # a half-built attempt that never became active
++            aside = root.with_name(f"{root.name}.unused-{int(time.time())}")
++            os.replace(root, aside)
++            progress(f"[season] moved an unused folder aside to {aside.name}")
++        new_store = Store.open(new_cfg)
++        try:
++            names = old_store.names.all()
++            new_store.names.set_many(dict(names))
++            if keep_dns:
++                for user in old_store.dns.list():
++                    new_store.dns.add(user)
++            for key in CARRIED_SETTINGS:
++                value = old_store.settings.get(key)
++                if value is not None:
++                    new_store.settings.set(key, value)
++        finally:
++            new_store.db.close()
++        progress(f"[season] created {name} in {root} with {len(names)} name(s)"
++                 + (f" and {len(old_store.dns.list())} do-not-snipe" if keep_dns else ""))
++
++        # 4. the switch: one atomic write ----------------------------------------------------------------
++        registry = env.registry
++        snap = registry.snapshot(old_cfg)
++        end = _closing_end(env, start)
++        registry.save(snap.after_starting(season, closing_end=end))
++        progress(f"[season] {old} closed (ends {end.isoformat()}); {name} is now the active season")
++        env.refresh_season(force=True)
++        env.close_connections()
++
++    # 5. wrap-up (outside the lock: the new season has its own) --------------------------------------------
++    if fold(old_cfg.db_path):
++        progress(f"[season] {old}'s database is now a single file")
++    if start <= _today(env) and env.slack is not None:
++        try:
++            progress(f"[season] first sync of {name}")
++            sync_service.run_sync(env, quick=True, progress=progress)
++        except Exception as exc:  # noqa: BLE001 - the season exists either way; the bot syncs on its own schedule
++            progress(f"[season] the first sync did not finish ({exc}); the bot will retry it")
++    progress(f"[season] done. {name} is live; {old} is read-only.")
++    return {"closed": old, "active": name, "start": start.isoformat(), "end": end.isoformat()}
+diff --git a/snipesbot/services/sync.py b/snipesbot/services/sync.py
+index 2027c83..1252646 100644
+--- a/snipesbot/services/sync.py
++++ b/snipesbot/services/sync.py
+@@ -56,8 +56,13 @@ def season_start_ts(env: Env) -> float:
+ 
+ 
+ def run_sync(env: Env, *, since: Optional[float] = None, full: bool = False,
+-             repair_reactions: bool = False, progress: Callable[[str], None] = print) -> SyncStats:
+-    """Run one sync pass. Raises `store.Busy` if another pass is running."""
++             repair_reactions: bool = False, quick: bool = False,
++             progress: Callable[[str], None] = print) -> SyncStats:
++    """Run one sync pass. Raises `store.Busy` if another pass is running.
++
++    `quick=True` stops after archive + discover + deletions: it never re-checks bot reactions on
++    Slack (the slow, rate-limited part), so it is bounded by the size of the channel. Closing a season
++    uses it; the bot's own timer does the thorough pass later."""
+     default_run = since is None and not full
+     started = time.time()
+     if full:
+@@ -79,7 +84,10 @@ def run_sync(env: Env, *, since: Optional[float] = None, full: bool = False,
+         stats.archived, stats.replies = res["archived"], res["replies"]
+ 
+         _discover(env, since, stats, progress)
+-        _recount(env, stats, repair_reactions, progress)
++        if quick:
++            progress("[sync] quick pass: not re-checking reactions on Slack")
++        else:
++            _recount(env, stats, repair_reactions, progress)
+         _detect_deletions(env, since, res["seen"], stats, progress)
+ 
+         if default_run:
+@@ -100,9 +108,11 @@ def _recount(env: Env, stats: SyncStats, repair_reactions: bool, progress) -> No
+     """Re-run the detector on automatic entries. Slack is only asked about an
+     entry whose bot reaction is known to be stale (or for every entry when
+     `repair_reactions` asks to verify everything)."""
+-    for entry in env.store.entries.all_active():
+-        if entry.is_derived or entry.kind is Kind.SPECIAL:
+-            continue
++    entries = [e for e in env.store.entries.all_active() if not e.is_derived and e.kind is not Kind.SPECIAL]
++    progress(f"[recount] checking {len(entries)} entries"
++             + (" (verifying every reaction on Slack; Slack rate limits make this slow)" if repair_reactions else ""))
++    slack_calls = 0
++    for entry in entries:
+         before = entry
+         if not entry.manually_resolved:
+             entry = entry_service.reclassify(env, entry, entry.caption)   # also repairs a stale reaction
+@@ -111,10 +121,14 @@ def _recount(env: Env, stats: SyncStats, repair_reactions: bool, progress) -> No
+                 progress(f"[sync] {entry.id}: {before.kind.value} -> {entry.kind.value}")
+         stale = entry.reacted_kind is not entry.kind
+         if env.slack is not None and (stale or repair_reactions):
++            slack_calls += 1
++            if slack_calls % 20 == 0:
++                progress(f"[recount] {slack_calls} Slack reaction calls so far")
+             if sync_reaction(env, entry.channel, entry.message_ts, entry.kind) and stale:
+                 entry = env.store.entries.update(entry.id, reacted_kind=entry.kind)
+         if before.reacted_kind is not before.kind and entry.reacted_kind is entry.kind:
+             stats.reactions_repaired += 1
++    progress(f"[recount] done ({slack_calls} Slack reaction call(s))")
+ 
+ 
+ def _detect_deletions(env: Env, since: float, seen: set, stats: SyncStats, progress) -> None:
+diff --git a/snipesbot/slack_app/__init__.py b/snipesbot/slack_app/__init__.py
+index 37f7628..fd77519 100644
+--- a/snipesbot/slack_app/__init__.py
++++ b/snipesbot/slack_app/__init__.py
+@@ -17,6 +17,11 @@ def build_app(env: Env, app: Optional[App] = None) -> App:
+     add_rate_limit_retry(app.client)
+     env.slack = app.client
+ 
++    @app.middleware
++    def follow_the_active_season(next):
++        env.refresh_season()        # a new season may have been started from the webapp; switch before handling anything
++        next()
++
+     @app.event("message")
+     def on_message(event):
+         events.handle_message_event(env, event)
+diff --git a/snipesbot/slack_app/events.py b/snipesbot/slack_app/events.py
+index 6615456..a9ba74f 100644
+--- a/snipesbot/slack_app/events.py
++++ b/snipesbot/slack_app/events.py
+@@ -14,6 +14,7 @@ _SNIPE_REPLY_RE = re.compile(r"#snipe\b", re.IGNORECASE)
+ 
+ 
+ def handle_message_event(env: Env, event: dict) -> None:
++    env.refresh_season()           # a new season may have been started from the webapp
+     cfg = env.cfg
+     if event.get("bot_id"):
+         return
+diff --git a/snipesbot/store/__init__.py b/snipesbot/store/__init__.py
+index e5958a8..cad78ae 100644
+--- a/snipesbot/store/__init__.py
++++ b/snipesbot/store/__init__.py
+@@ -16,6 +16,7 @@ __all__ = ["Store", "Busy", "media_files"]
+ class Store:
+     def __init__(self, db: Database, files_dir: Path):
+         self.db = db
++        self.readonly = db.readonly
+         self.entries = EntryStore(db)
+         self.archive = ArchiveStore(db, files_dir)
+         self.settings = SettingsStore(db)
+@@ -28,5 +29,5 @@ class Store:
+         self.tests = TestMessageStore(db)
+ 
+     @classmethod
+-    def open(cls, cfg) -> "Store":
+-        return cls(Database(cfg.db_path), cfg.archive_files_dir)
++    def open(cls, cfg, *, readonly: bool = False) -> "Store":
++        return cls(Database(cfg.db_path, readonly=readonly), cfg.archive_files_dir)
+diff --git a/snipesbot/web/__init__.py b/snipesbot/web/__init__.py
+index 6c372e0..1edcb06 100644
+--- a/snipesbot/web/__init__.py
++++ b/snipesbot/web/__init__.py
+@@ -10,7 +10,7 @@ from ..services.entries import EntryNotFound, InvalidTransition
+ from ..services.maintenance import JobRunner
+ from ..store import Busy
+ from . import auth
+-from .api import compare, compare_import, entries, graph, people, scoring, system
++from .api import compare, compare_import, entries, graph, people, scoring, seasons, system
+ 
+ 
+ def create_app(env: Env) -> Flask:
+@@ -22,12 +22,16 @@ def create_app(env: Env) -> Flask:
+     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+     auth.install(app, env.cfg)
+ 
+-    for module in (compare, compare_import, entries, graph, people, scoring, system):
++    for module in (compare, compare_import, entries, graph, people, scoring, seasons, system):
+         app.register_blueprint(module.bp, url_prefix="/api")
+ 
++    @app.before_request
++    def _follow_the_active_season():
++        env.refresh_season()      # another process may have started a new season; cheap (one stat, throttled)
++
+     @app.teardown_request
+     def _release_connection(_exc):
+-        env.store.db.close()      # each request runs on its own thread; don't leak its connection
++        env.close_connections()   # each request runs on its own thread; don't leak its connections
+ 
+     @app.get("/")
+     def index():
+diff --git a/snipesbot/web/api/entries.py b/snipesbot/web/api/entries.py
+index f3eda12..7ed14b2 100644
+--- a/snipesbot/web/api/entries.py
++++ b/snipesbot/web/api/entries.py
+@@ -8,7 +8,7 @@ from flask import Blueprint, jsonify, request, send_file
+ from ...analysis.stats import day_name, time_bucket
+ from ...models import PENDING_KINDS, Kind
+ from ...services import archiver, context as context_service, entries as svc
+-from ..deps import env
++from ..deps import all_envs, env, requested_season
+ from ..serializers import ViewContext, entry_view
+ 
+ bp = Blueprint("entries", __name__)
+@@ -27,6 +27,21 @@ def _view(entry):
+     return entry_view(ViewContext.build(env(), [entry]), entry)
+ 
+ 
++def _matching(e, args: dict) -> list:
++    """Entries of one season that satisfy the listing's filters (see list_entries)."""
++    found = e.store.entries.find(
++        kinds=args["kinds"], manual=args["manual"], sniper=args["sniper"], text=args["text"],
++        newest_first=args["newest_first"])
++    tz = e.cfg.tz
++    sniped, day, bucket, notable, review = args["sniped"], args["day"], args["bucket"], args["notable"], args["review"]
++    return [x for x in found
++            if (not sniped or sniped in x.sniped)
++            and (not day or day_name(x, tz) == day)
++            and (not bucket or time_bucket(x.local_time(tz).hour) == bucket)
++            and (notable is None or x.notable == notable)
++            and (not review or x.needs_review)]
++
++
+ @bp.get("/entries")
+ def list_entries():
+     """One listing endpoint for the Review Queue, Manual Decisions and Search tabs.
+@@ -34,8 +49,10 @@ def list_entries():
+     Filters: review (pending + snipes with nobody sniped), pending, kind (csv), manual,
+     notable, sniper, sniped, day, time, q.
+     Paging: limit (omit for all) and offset. Review is oldest-first by default.
++    Season: `season=NAME` lists a closed season (read-only); `season=all` lists every season
++    together (each entry says which one it came from).
+     """
+-    e = env()
++    e = env(allow_all=True)
+     pending, review = _flag("pending"), _flag("review")
+     kinds = _csv("kind")
+     try:
+@@ -48,25 +65,32 @@ def list_entries():
+         kind_filter = (kind_filter or set(PENDING_KINDS)) & PENDING_KINDS
+ 
+     order = request.args.get("order") or ("asc" if (pending or review) else "desc")
+-    found = e.store.entries.find(
+-        kinds=kind_filter, manual=_flag("manual"), sniper=request.args.get("sniper") or None,
+-        text=(request.args.get("q") or "").strip() or None, newest_first=(order != "asc"),
+-    )
+-    sniped, day, bucket, notable = request.args.get("sniped"), request.args.get("day"), request.args.get("time"), _flag("notable")
+-    tz = e.cfg.tz
+-    found = [x for x in found
+-             if (not sniped or sniped in x.sniped)
+-             and (not day or day_name(x, tz) == day)
+-             and (not bucket or time_bucket(x.local_time(tz).hour) == bucket)
+-             and (notable is None or x.notable == notable)
+-             and (not review or x.needs_review)]
+-
+-    total = len(found)
++    args = {
++        "kinds": kind_filter, "manual": _flag("manual"), "sniper": request.args.get("sniper") or None,
++        "text": (request.args.get("q") or "").strip() or None, "newest_first": order != "asc",
++        "sniped": request.args.get("sniped"), "day": request.args.get("day"), "bucket": request.args.get("time"),
++        "notable": _flag("notable"), "review": review,
++    }
+     try:
+         limit = int(request.args["limit"]) if request.args.get("limit") else None
+         offset = max(0, int(request.args.get("offset") or 0))
+     except ValueError:
+         return jsonify({"error": "limit/offset must be integers"}), 400
++
++    if requested_season() == "all":
++        # One query per season file, merged by posting time. Slack user ids are the same in every
++        # season, so a person is one person throughout; each entry is rendered by its own season.
++        pairs = [(se, x) for _season, se in all_envs() for x in _matching(se, args)]
++        pairs.sort(key=lambda p: float(p[1].message_ts), reverse=args["newest_first"])
++        total = len(pairs)
++        page = pairs[offset: offset + limit] if limit else pairs[offset:]
++        contexts = {}
++        for se in {id(se): se for se, _x in page}.values():
++            contexts[id(se)] = ViewContext.build(se, [x for s2, x in page if s2 is se])
++        return jsonify({"entries": [entry_view(contexts[id(se)], x) for se, x in page], "total": total})
++
++    found = _matching(e, args)
++    total = len(found)
+     page = found[offset: offset + limit] if limit else found[offset:]
+     ctx = ViewContext.build(e, page)
+     return jsonify({"entries": [entry_view(ctx, x) for x in page], "total": total})
+diff --git a/snipesbot/web/api/people.py b/snipesbot/web/api/people.py
+index 53f5427..6edc36b 100644
+--- a/snipesbot/web/api/people.py
++++ b/snipesbot/web/api/people.py
+@@ -4,15 +4,21 @@ from __future__ import annotations
+ from flask import Blueprint, jsonify, request
+ 
+ from ...services import people
+-from ..deps import env
++from ..deps import all_envs, env, requested_season
+ 
+ bp = Blueprint("people", __name__)
+ 
+ 
+ @bp.get("/users")
+ def users():
+-    """Every user with a cached name, for the 'who was sniped' autocomplete."""
+-    names = env().store.names.all()
++    """Every user with a cached name, for the 'who was sniped' autocomplete.
++    `?season=all` merges every season's names (for Search across seasons)."""
++    if requested_season() == "all":
++        names = {}
++        for _season, se in reversed(all_envs()):          # oldest first, so the newest spelling wins
++            names.update(se.store.names.all())
++    else:
++        names = env().store.names.all()
+     rows = [{"id": uid, "name": name or "", "display": people.display(uid, names)} for uid, name in names.items()]
+     rows.sort(key=lambda u: u["name"].lower())
+     return jsonify({"users": rows})
+diff --git a/snipesbot/web/api/scoring.py b/snipesbot/web/api/scoring.py
+index d46d8f6..1d7c527 100644
+--- a/snipesbot/web/api/scoring.py
++++ b/snipesbot/web/api/scoring.py
+@@ -33,7 +33,7 @@ def _matrix_json(stats, order, row_totals, col_totals, cells, editable):
+         "users": [{"id": u, "display": people.display(u, names)} for u in order],
+         "row_totals": {u: row_totals.get(u, 0) for u in order},
+         "col_totals": {u: col_totals.get(u, 0) for u in order},
+-        "cells": cells, "editable": editable and auth.can_edit(),
++        "cells": cells, "editable": editable and auth.can_edit() and not env().read_only,
+         "adjustments": {u: stats.adjustments.get(u, 0) for u in order},
+     })
+ 
+diff --git a/snipesbot/web/api/seasons.py b/snipesbot/web/api/seasons.py
+new file mode 100644
+index 0000000..f55b943
+--- /dev/null
++++ b/snipesbot/web/api/seasons.py
+@@ -0,0 +1,63 @@
++"""Seasons: the list every role can browse, and starting a new one (admin, under Maintenance)."""
++from __future__ import annotations
++
++from flask import Blueprint, current_app, jsonify, request
++
++from ... import seasons as season_registry
++from ...services import seasons as season_service
++from ...store import Busy
++from ..deps import base_env
++
++bp = Blueprint("seasons", __name__)
++
++
++@bp.get("/seasons")
++def list_seasons():
++    """Every season whose files are on this server, newest first. Feeds the Season menus."""
++    base = base_env()
++    base.refresh_season()
++    snap = base.snapshot()
++    out = []
++    for s in snap.newest_first():
++        if not season_registry.apply_to_cfg(base.cfg, s).db_path.exists():
++            continue                                    # listed but its files are gone: don't offer a dead choice
++        out.append({"name": s.name, "start": s.start.isoformat(), "end": s.end.isoformat() if s.end else None,
++                    "closed": s.closed, "active": s.name == snap.current.name})
++    return jsonify({"active": snap.current.name, "seasons": out})
++
++
++# ---- admin only: /api/maintenance/* needs the admin role (see auth.ADMIN_ONLY) ------------------------------
++
++def _body() -> dict:
++    body = request.get_json(silent=True) or {}
++    return {"name": str(body.get("name") or "").strip(), "start": str(body.get("start") or "").strip(),
++            "keep_dns": bool(body.get("keep_dns", True)), "skip_sync": bool(body.get("skip_sync")), "confirm": str(body.get("confirm") or "")}
++
++
++@bp.get("/maintenance/seasons/current")
++def current():
++    return jsonify(season_service.current_card(base_env()))
++
++
++@bp.post("/maintenance/seasons/preview")
++def preview():
++    b = _body()
++    return jsonify(season_service.preview(base_env(), b["name"], b["start"], b["keep_dns"], b["skip_sync"]))
++
++
++@bp.post("/maintenance/seasons/apply")
++def apply():
++    """Starts the job (progress shows in the header pill, like a sync). The new season's name must be
++    typed back as `confirm`: this closes the current season."""
++    b = _body()
++    plan = season_service.preview(base_env(), b["name"], b["start"], b["keep_dns"], b["skip_sync"])
++    if not plan["ok"]:
++        return jsonify({"error": " ".join(plan["errors"])}), 400
++    if b["confirm"].strip() != b["name"]:
++        return jsonify({"error": "Type the new season's name exactly to confirm."}), 400
++    try:
++        run_id = current_app.config["RUNNER"].start("new_season", {"name": b["name"], "start": b["start"], "keep_dns": b["keep_dns"],
++                                                                      "skip_sync": b["skip_sync"]})
++    except Busy as exc:
++        return jsonify({"error": str(exc)}), 409
++    return jsonify({"run_id": run_id})
+diff --git a/snipesbot/web/api/system.py b/snipesbot/web/api/system.py
+index 9dd65ec..04324a8 100644
+--- a/snipesbot/web/api/system.py
++++ b/snipesbot/web/api/system.py
+@@ -27,6 +27,7 @@ def status():
+     last = e.store.settings.get(sync_service.WATERMARK_KEY)
+     return jsonify({
+         "activity": _activity(),
++        "season": e.cfg.season_name,
+         "entries": e.store.entries.count(),
+         "needs_review": e.store.entries.count_needs_review(),
+         "last_sync": datetime.fromtimestamp(last, e.cfg.tz).isoformat(timespec="seconds") if last else None,
+@@ -71,7 +72,8 @@ def download_database():
+             data = f.read()
+     finally:
+         os.unlink(tmp)
+-    name = "snipesbot-%s.db" % _time.strftime("%Y%m%d-%H%M")
++    season = f"{env().cfg.season_name}-" if env().read_only else ""
++    name = "snipesbot-%s%s.db" % (season, _time.strftime("%Y%m%d-%H%M"))
+     return Response(data, mimetype="application/vnd.sqlite3",
+                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
+ 
+@@ -79,8 +81,11 @@ def download_database():
+ @bp.get("/season-report.html")
+ def season_report_page():
+     """The season-end report, built fresh. ?download=1 saves it instead of showing it."""
+-    page = season_report.build(env(), request.args.get("title") or "Snipes season report")
+-    headers = {"Content-Disposition": 'attachment; filename="season_report.html"'} if request.args.get("download") else {}
++    e = env()
++    page = season_report.build(e, request.args.get("title") or (
++        f"Snipes season report \u2014 {e.cfg.season_name}" if e.read_only else "Snipes season report"))
++    filename = f"season_report_{e.cfg.season_name}.html" if e.read_only else "season_report.html"
++    headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if request.args.get("download") else {}
+     return Response(page, mimetype="text/html", headers=headers)
+ 
+ 
+@@ -93,7 +98,7 @@ def maintenance_status():
+ def tasks():
+     return jsonify({k: {"label": t.label, "description": t.description, "dangerous": t.dangerous,
+                         "params": [{"name": p.name, "label": p.label, "kind": p.kind, "help": p.help} for p in t.params]}
+-                    for k, t in maintenance.TASKS.items()})
++                    for k, t in maintenance.TASKS.items() if not t.hidden})
+ 
+ 
+ @bp.post("/maintenance/<key>/run")
+diff --git a/snipesbot/web/auth.py b/snipesbot/web/auth.py
+index 6a86e49..4bfbdec 100644
+--- a/snipesbot/web/auth.py
++++ b/snipesbot/web/auth.py
+@@ -44,7 +44,7 @@ _NAMES = {v: k for k, v in LEVELS.items()}
+ 
+ # What a viewer may read. (Everything else needs a reviewer; /api/maintenance/ needs an admin.)
+ VIEWER_READS = re.compile(
+-    r"^(/|/api/(session|status|users|files/[^/]+|graph/[^/]+|matrix/(coded|manual|true)"
++    r"^(/|/api/(session|status|users|seasons|files/[^/]+|graph/[^/]+|matrix/(coded|manual|true)"
+     r"|analysis|analysis/logic|season-report\.html|database\.sqlite"
+     r"|entries|entries/[^/]+/(context|replies)))$")
+ ADMIN_ONLY = re.compile(r"^/api/maintenance(/|$)")
+diff --git a/snipesbot/web/deps.py b/snipesbot/web/deps.py
+index 2277e2f..264d095 100644
+--- a/snipesbot/web/deps.py
++++ b/snipesbot/web/deps.py
+@@ -1,8 +1,55 @@
+ """Access to the shared Env from request handlers."""
+-from flask import current_app
++from urllib.parse import quote
++
++from flask import abort, current_app, g, jsonify, make_response, request
+ 
+ from ..env import Env
+ 
+ 
+-def env() -> Env:
++def base_env() -> Env:
++    """The live Env: always the active season."""
+     return current_app.config["ENV"]
++
++
++def _refuse(message: str, status: int):
++    abort(make_response(jsonify({"error": message}), status))
++
++
++def requested_season() -> str:
++    return (request.args.get("season") or "").strip()
++
++
++def env(allow_all: bool = False) -> Env:
++    """The Env for this request: the active season, or -- for a GET that carries `?season=NAME` --
++    that closed season, opened read-only. `?season=all` is only meaningful to the few endpoints that
++    pass `allow_all=True` (they loop over `all_envs()` themselves); anywhere else it is refused."""
++    cached = g.get("_season_env")
++    if cached is not None:
++        return cached
++    base = base_env()
++    name, found = requested_season(), base
++    if name == "all":
++        if not allow_all:
++            _refuse("'all seasons' is only available for Search", 400)
++    elif name and name != base.cfg.season_name:
++        if request.method not in ("GET", "HEAD"):
++            _refuse("closed seasons are read-only", 400)
++        try:
++            found = base.season_view(name)
++        except KeyError:
++            _refuse(f"unknown season '{name}'", 404)
++        except FileNotFoundError:
++            _refuse(f"the files for season '{name}' are missing from this server", 404)
++    g._season_env = found
++    return found
++
++
++def all_envs() -> list:
++    """[(Season, Env)] for every season, newest first (the active one is the live Env)."""
++    return base_env().all_seasons()
++
++
++def season_query(e: Env) -> str:
++    """'?season=NAME' for anything served out of a closed season, so a photo or a link keeps
++    pointing at the season it came from. Empty for the active season."""
++    return f"?season={quote(e.cfg.season_name, safe='')}" if e.read_only else ""
+diff --git a/snipesbot/web/serializers.py b/snipesbot/web/serializers.py
+index 00916a7..f6c9859 100644
+--- a/snipesbot/web/serializers.py
++++ b/snipesbot/web/serializers.py
+@@ -7,7 +7,8 @@ from typing import Iterable
+ from .. import classifier
+ from ..env import Env
+ from ..models import Entry, Kind
+-from ..services import people
++from ..services import context as context_service, people
++from .deps import season_query
+ 
+ INCOMPLETE_LABEL = "Snipe \u2014 who was sniped?"
+ 
+@@ -31,8 +32,8 @@ class ViewContext:
+         return cls(env, env.store.names.all(), frozenset(env.store.dns.list()))
+ 
+ 
+-def photo_url(entry: Entry) -> str | None:
+-    return f"/api/files/{entry.file.id}" if entry.file else None
++def photo_url(entry: Entry, suffix: str = "") -> str | None:
++    return f"/api/files/{entry.file.id}{suffix}" if entry.file else None
+ 
+ 
+ def guessed_ids(entry: Entry) -> list:
+@@ -50,8 +51,10 @@ def entry_view(ctx: ViewContext, e: Entry) -> dict:
+     guessed = guessed_ids(e)
+     no_points = [u for u in e.sniped if u in ctx.dns]
+     t = e.local_time(env.cfg.tz)
++    sfx = season_query(env)
+     return {
+         "id": e.id,
++        "season": env.cfg.season_name if env.read_only else None,     # set only for a closed season's entries
+         "kind": e.kind.value,
+         "kind_label": INCOMPLETE_LABEL if e.incomplete else e.kind.label,
+         "incomplete": e.incomplete,
+@@ -70,9 +73,9 @@ def entry_view(ctx: ViewContext, e: Entry) -> dict:
+         "no_points_ids": no_points,
+         "no_points_display": [people.display(u, names) for u in no_points],
+         "caption": people.render_text(e.caption, names),
+-        "photo_url": photo_url(e),
++        "photo_url": photo_url(e, sfx),
+         "is_video": bool(e.file and e.file.is_video),
+-        "extra_files": [{"id": f.id, "name": f.name, "is_video": f.is_video} for f in e.extra_files],
++        "extra_files": [context_service.file_ref_dict(f, sfx) for f in e.extra_files],
+         "date_time": t.isoformat(timespec="seconds"),
+         "date": t.strftime("%Y-%m-%d"),
+         "time": t.strftime("%H:%M:%S"),
+diff --git a/snipesbot/web/static/js/entryCard.js b/snipesbot/web/static/js/entryCard.js
+index e756a69..d219a68 100644
+--- a/snipesbot/web/static/js/entryCard.js
++++ b/snipesbot/web/static/js/entryCard.js
+@@ -1,4 +1,4 @@
+-import { api } from './api.js';
++import { api, query } from './api.js';
+ import { createChipInput } from './chipInput.js';
+ import { el, fromHtml, html } from './dom.js';
+ import { loadUsers } from './users.js';
+@@ -33,7 +33,7 @@ export function filePlaceholder(f) {
+     `${f.is_video ? '🎥' : '📷'} [${label}]${f.name ? ' ' + f.name : ''} `,
+     el('span', { class: 'img-hint', text: '(click to load)' }));
+   btn.addEventListener('click', () => {
+-    const media = el(f.is_video ? 'video' : 'img', { class: 'ctx-inline-img', src: `/api/files/${encodeURIComponent(f.id)}` });
++    const media = el(f.is_video ? 'video' : 'img', { class: 'ctx-inline-img', src: f.url || `/api/files/${encodeURIComponent(f.id)}` });
+     if (f.is_video) { media.controls = true; media.preload = 'metadata'; } else media.loading = 'lazy';
+     media.addEventListener('error', () => media.replaceWith(el('span', { class: 'img-hint', text: '(file unavailable)' })));
+     btn.replaceWith(media);
+@@ -76,6 +76,7 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
+     <div class="entry-header">
+       <span class="entry-title"></span>
+       <span class="badge ${entry.kind}${entry.incomplete ? ' incomplete' : ''}">${entry.kind_label}</span>
++      ${entry.season ? html`<span class="badge season" title="From a closed season: read-only.">${entry.season}</span>` : ''}
+       ${entry.manually_resolved ? html`<span class="badge manual">manual</span>` : ''}
+       ${entry.no_points_ids.length ? html`<span class="badge nopoints" title="A snipe of someone on the do-not-snipe list is logged, but earns nobody points.">no points · ${entry.no_points_display.join(', ')} is do-not-snipe</span>` : ''}
+       ${entry.permalink ? html`<a href="${entry.permalink}" target="_blank" rel="noopener">open in Slack</a>` : ''}
+@@ -108,7 +109,7 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
+   const thread = focus ? el('div', { class: 'focus-thread' }) : null;
+   async function loadContext() {
+     try {
+-      const ctx = await api(`/entries/${entry.id}/context?before=${counts.before}&after=${counts.after}`);
++      const ctx = await api(`/entries/${entry.id}/context` + query({ before: counts.before, after: counts.after, season: entry.season }));
+       beforeEl.replaceChildren(...ctx.before.map((m) => messageEl(m)));
+       afterEl.replaceChildren(...ctx.after.map((m) => messageEl(m)));
+       // In the one-screen layout, keep the photo's own caption in view as context loads around it.
+@@ -117,7 +118,7 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
+   }
+   earlier.addEventListener('click', () => { counts.before += CONTEXT_STEP; loadContext(); });
+   later.addEventListener('click', () => { counts.after += CONTEXT_STEP; loadContext(); });
+-  api(`/entries/${entry.id}/replies`).then(({ replies }) => {
++  api(`/entries/${entry.id}/replies` + query({ season: entry.season })).then(({ replies }) => {
+     if (!replies.length) return;
+     repliesEl.replaceChildren(el('div', { class: 'thread-label', text: 'Thread replies' }),
+       ...replies.map((m) => messageEl(m, 'reply')));
+@@ -168,7 +169,8 @@ export async function createEntryCard(entry, { onChange, onNotable, layout = 'st
+ 
+   // ---- assembly -------------------------------------------------------------------------------------------
+   const custom = controls ? controls({ users, setBusy }) : null;
+-  const controlNodes = custom ? [custom] : [chipRow, buttons];
++  // An entry from a closed season is read-only: no chips, no state buttons, no notable toggle.
++  const controlNodes = entry.season ? [] : custom ? [custom] : [chipRow, buttons];
+   if (focus) {
+     thread.append(beforeEl, earlier, caption, afterEl, later, repliesEl);
+     card.append(header,
+diff --git a/snipesbot/web/static/js/main.js b/snipesbot/web/static/js/main.js
+index 491b2b5..986f4f1 100644
+--- a/snipesbot/web/static/js/main.js
++++ b/snipesbot/web/static/js/main.js
+@@ -1,6 +1,7 @@
+ import { api } from './api.js';
+ import { $, $$ } from './dom.js';
+ import { initModal } from './modal.js';
++import { loadSeasons, noteActive, onSeasonChange, seasonQuery } from './seasons.js';
+ 
+ const TABS = {
+   livelog: () => import('./tabs/livelog.js'),
+@@ -64,8 +65,9 @@ async function refreshMeta() {
+   try {
+     const s = await api('/status');
+     const review = s.needs_review ? ` • ${s.needs_review} to review` : '';
+-    $('#meta').textContent = `${s.entries} entries${review} • last sync ${s.last_sync ? new Date(s.last_sync).toLocaleString() : 'never'}`;
++    $('#meta').textContent = `${s.season ? s.season + ' • ' : ''}${s.entries} entries${review} • last sync ${s.last_sync ? new Date(s.last_sync).toLocaleString() : 'never'}`;
+     showActivity(s.activity);
++    noteActive(s.season);                                  // someone started a new season: refresh the season menus
+   } catch {
+     $('#meta').textContent = '⚠️ couldn’t reach the server, retrying…';
+   }
+@@ -89,6 +91,13 @@ async function start() {
+ }
+ 
+ initModal();
++// The Recap and Database links follow the season chosen on the Search / Analysis / Matrix / Graph tabs.
++const pointLinks = () => {
++  $('#recap-link').href = '/api/season-report.html' + seasonQuery();
++  $('#db-link').href = '/api/database.sqlite' + seasonQuery();
++};
++onSeasonChange(pointLinks);
++loadSeasons().then(pointLinks);
+ $$('.tab-btn').forEach((b) => b.addEventListener('click', () => show(b.dataset.tab)));
+ start();
+ refreshMeta();
+diff --git a/snipesbot/web/static/js/seasons.js b/snipesbot/web/static/js/seasons.js
+new file mode 100644
+index 0000000..7d73ebd
+--- /dev/null
++++ b/snipesbot/web/static/js/seasons.js
+@@ -0,0 +1,63 @@
++// Which season the Search / Analysis / Matrix / Graph tabs (and the Recap link) are looking at.
++// One shared choice: pick a season on one tab and the others follow. '' means the active season;
++// 'all' (Search only) means every season at once.
++import { api, query } from './api.js';
++import { el } from './dom.js';
++
++let listing = null;            // { active, seasons: [{name, start, end, closed, active}] }
++let selected = '';
++const listeners = new Set();
++
++export async function loadSeasons(force = false) {
++  if (!listing || force) {
++    try { listing = await api('/seasons'); } catch { listing = listing || { active: '', seasons: [] }; }
++    // A season that has since stopped being offered (or become the active one) can't stay selected.
++    if (selected && selected !== 'all' && (!listing.seasons.some((s) => s.name === selected) || selected === listing.active)) selected = '';
++  }
++  return listing;
++}
++
++/** Tell the page which season is active right now (the header polls /status). Reloads the list if it changed. */
++export async function noteActive(name) {
++  if (listing && name && listing.active !== name) { await loadSeasons(true); notify(); }
++}
++
++export const onSeasonChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
++const notify = () => listeners.forEach((fn) => { try { fn(selected); } catch { /* one listener must not stop the rest */ } });
++
++export function setSeason(value) {
++  selected = value === (listing?.active ?? '') ? '' : value;
++  notify();
++}
++
++/** The `season` query value for a tab: '' (the active season) unless another is chosen.
++ *  A tab that can't show every season at once treats 'all' as the active one. */
++export const seasonFor = ({ allowAll = false } = {}) => (selected === 'all' && !allowAll ? '' : selected);
++
++/** '?season=…' (or '') for links and fetches. */
++export const seasonQuery = (opts) => query({ season: seasonFor(opts) });
++
++/**
++ * A season <select>. Hidden while there is only one season, so a fresh install looks the same as before.
++ * `onChange()` fires only when the person changes it here; the other pickers just follow.
++ */
++export function createSeasonSelect({ allowAll = false, onChange } = {}) {
++  const select = el('select', { 'aria-label': 'Season' });
++  const wrap = el('label', { class: 'review-mode-label season-picker', hidden: '' }, 'Season: ', select);
++
++  const paint = () => {
++    const seasons = listing?.seasons || [];
++    wrap.hidden = seasons.length < 2;
++    select.replaceChildren(
++      ...seasons.map((s) => el('option', { value: s.active ? '' : s.name, text: s.active ? `${s.name} (current)` : s.name })),
++      ...(allowAll ? [el('option', { value: 'all', text: 'All seasons' })] : []));
++    select.value = seasonFor({ allowAll });
++    if (select.value !== seasonFor({ allowAll })) select.value = '';
++  };
++  select.addEventListener('change', () => { setSeason(select.value); onChange?.(select.value); });
++  onSeasonChange(() => paint());
++  loadSeasons().then(paint);
++  return { el: wrap, refresh: paint };
++}
++
++window.addEventListener('snipesbot:season', async () => { await loadSeasons(true); notify(); });   // a new season was just started
+diff --git a/snipesbot/web/static/js/tabs/analysis.js b/snipesbot/web/static/js/tabs/analysis.js
+index 766fc87..afb5e82 100644
+--- a/snipesbot/web/static/js/tabs/analysis.js
++++ b/snipesbot/web/static/js/tabs/analysis.js
+@@ -1,5 +1,6 @@
+ import { api } from '../api.js';
+ import { el, html, render } from '../dom.js';
++import { createSeasonSelect, seasonQuery } from '../seasons.js';
+ 
+ const fmt = (v) => (typeof v === 'number' ? v.toFixed(2).replace(/\.00$/, '') : v);
+ 
+@@ -7,15 +8,19 @@ const fmt = (v) => (typeof v === 'number' ? v.toFixed(2).replace(/\.00$/, '') :
+ const desc = (obj) => Object.entries(obj).sort((a, b) => (b[1] - a[1]) || String(a[0]).localeCompare(String(b[0])));
+ 
+ export function mount(panel) {
++  const picker = createSeasonSelect({ onChange: () => load() });
+   const run = el('button', { type: 'button', class: 'btn', text: 'Run fresh analysis' });
+   const body = el('div', { style: 'margin-top:14px' });
+-  const report = el('a', { class: 'btn', href: '/api/season-report.html', target: '_blank', rel: 'noopener', text: 'Season report' });
+-  const save = el('a', { class: 'btn', href: '/api/season-report.html?download=1', text: 'Download report' });
+-  panel.append(run, ' ', report, ' ', save, body);
++  const report = el('a', { class: 'btn', target: '_blank', rel: 'noopener', text: 'Season report' });
++  const save = el('a', { class: 'btn', text: 'Download report' });
++  panel.append(picker.el, ' ', run, ' ', report, ' ', save, body);
+ 
+   async function load() {
++    const season = seasonQuery();
++    report.href = '/api/season-report.html' + season;                       // the recap for the season being shown
++    save.href = '/api/season-report.html' + (season ? `${season}&download=1` : '?download=1');
+     render(body, 'Loading…');
+-    const [d, logic] = await Promise.all([api('/analysis'), api('/analysis/logic')]);
++    const [d, logic] = await Promise.all([api('/analysis' + season), api('/analysis/logic')]);
+     const order = Object.fromEntries(logic.analyses.map((a) => [a.key, a.order]));
+     const dictTable = (title, key, obj) => html`
+       <div class="stat-block"><h3>${title}</h3><div class="caption">${order[key] || ''}</div><table><tbody>
+diff --git a/snipesbot/web/static/js/tabs/graph.js b/snipesbot/web/static/js/tabs/graph.js
+index 37a0d0a..c7a5e65 100644
+--- a/snipesbot/web/static/js/tabs/graph.js
++++ b/snipesbot/web/static/js/tabs/graph.js
+@@ -1,6 +1,7 @@
+ import { api } from '../api.js';
+ import { el, empty, render } from '../dom.js';
+ import { buildGraph, createSimulation, nodeColor } from '../graphLayout.js';
++import { createSeasonSelect, seasonQuery } from '../seasons.js';
+ 
+ const SOURCES = [['true', 'True'], ['coded', 'Coded']];
+ const LABELS_ALWAYS = 12;   // this many busiest people keep their name visible at any zoom
+@@ -26,8 +27,10 @@ export function mount(panel) {
+   const orphanBox = el('input', { type: 'checkbox' });
+   orphanBox.checked = true;
+   const summary = el('div', { class: 'review-mode-label', style: 'margin-top:8px' });
++  const picker = createSeasonSelect({ onChange: () => { userMoved = false; load(); } });
+   panel.append(
+     el('div', { class: 'review-controls' },
++      picker.el,
+       el('div', { class: 'matrix-subtabs' }, ...subtabs),
+       el('label', { class: 'review-mode-label' }, 'Hide links under ', minOut, ' ', minSlider),
+       el('label', { class: 'review-mode-label' }, 'Gravity ', gravSlider),
+@@ -282,7 +285,7 @@ export function mount(panel) {
+ 
+   async function load() {
+     summary.textContent = 'Loading…';
+-    data = await api(`/graph/${source}`);
++    data = await api(`/graph/${source}` + seasonQuery());
+     if (!data.users.length) { graph = { nodes: [], links: [], maxN: 1, maxTotal: 1 }; render(summary, empty('No one on the roster yet.')); requestDraw(); return; }
+     const top = Object.values(data.cells || {}).reduce((m, row) => Math.max(m, ...Object.values(row || {}), 0), 1);
+     minSlider.max = String(Math.max(1, top));
+diff --git a/snipesbot/web/static/js/tabs/maintenance.js b/snipesbot/web/static/js/tabs/maintenance.js
+index 321571f..6f7bac3 100644
+--- a/snipesbot/web/static/js/tabs/maintenance.js
++++ b/snipesbot/web/static/js/tabs/maintenance.js
+@@ -1,5 +1,6 @@
+ import { api } from '../api.js';
+ import { el, fromHtml, html } from '../dom.js';
++import { createSeasonsSection } from './seasons_section.js';
+ 
+ const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+ 
+@@ -8,9 +9,14 @@ export function mount(panel) {
+   const list = el('div');
+   const output = el('div', { class: 'console', style: 'display:none' });
+   const download = el('a', { class: 'btn', href: '/api/database.sqlite', text: '⬇ Download database (.db)' });
+-  panel.append(el('div', { class: 'review-controls' }, download), banner, list, output);
+-
+   const buttons = [];                 // { key, btn }
++  const seasonsSection = createSeasonsSection({
++    registerButton: (btn) => buttons.push({ key: 'new_season', btn }),
++    onStarted: (runId) => { announce(); watch(runId, 'new_season'); },
++    showError: (message) => { banner.hidden = false; banner.className = 'run-banner failed'; banner.textContent = `Not started: ${message}`; },
++  });
++  panel.append(el('div', { class: 'review-controls' }, download), banner, seasonsSection.el, list, output);
++
+   let poll = null;                    // polling the run we started (or resumed)
+   let watching = null;                // run id being watched
+   let ticker = null;                  // smooth mm:ss between polls
+@@ -59,7 +65,7 @@ export function mount(panel) {
+   }
+ 
+   function unlock() {
+-    buttons.forEach(({ btn }) => { btn.disabled = false; btn.textContent = 'Run'; btn.title = ''; });
++    buttons.forEach(({ btn }) => { btn.disabled = false; btn.textContent = btn.dataset.label || 'Run'; btn.title = ''; });
+   }
+ 
+   const announce = () => {
+@@ -83,6 +89,10 @@ export function mount(panel) {
+           showFinished(run);
+           unlock();
+           announce();
++          if (run.task === 'new_season') {
++            window.dispatchEvent(new CustomEvent('snipesbot:season'));   // the season menus and header pick up the new season
++            seasonsSection.reload();
++          }
+         } else {
+           showRunning(run);
+           lock(key || run.task, `Waiting for "${run.label}" to finish`);
+@@ -171,6 +181,7 @@ export function mount(panel) {
+         const tasks = await api('/maintenance/tasks');
+         list.replaceChildren(...Object.entries(tasks).map(([k, t]) => taskCard(k, t)));
+       }
++      await seasonsSection.reload();
+       await resume();
+     },
+   };
+diff --git a/snipesbot/web/static/js/tabs/matrix.js b/snipesbot/web/static/js/tabs/matrix.js
+index f078dc8..e9910d6 100644
+--- a/snipesbot/web/static/js/tabs/matrix.js
++++ b/snipesbot/web/static/js/tabs/matrix.js
+@@ -1,5 +1,6 @@
+ import { api } from '../api.js';
+ import { $, $$, el, empty, html, render } from '../dom.js';
++import { createSeasonSelect, seasonQuery } from '../seasons.js';
+ 
+ const CAPTIONS = {
+   coded: 'Read-only — exactly what the bot classified from #snipes. Rows are the sniper, columns are the victim.',
+@@ -28,7 +29,8 @@ export function mount(panel) {
+   const caption = el('div', { class: 'review-mode-label', style: 'margin-top:8px' });
+   const wrap = el('div', { class: 'matrix-scroll', style: 'margin-top:8px' });
+   zoom.addEventListener('input', () => wrap.style.setProperty('--zoom', zoom.value / 100));
+-  panel.append(el('div', { class: 'review-controls' }, el('div', { class: 'matrix-subtabs' }, ...tabs), refresh,
++  const picker = createSeasonSelect({ onChange: () => load() });
++  panel.append(el('div', { class: 'review-controls' }, picker.el, el('div', { class: 'matrix-subtabs' }, ...tabs), refresh,
+     el('label', { class: 'review-mode-label' }, 'Zoom ', zoom)), caption, wrap);
+ 
+   /** Recompute every total and score from what is currently typed in the cells. */
+@@ -59,7 +61,7 @@ export function mount(panel) {
+     const readOnlyRole = document.body.dataset.role === 'viewer';
+     caption.textContent = (readOnlyRole ? READONLY_CAPTIONS : CAPTIONS)[view];
+     render(wrap, 'Loading…');
+-    const d = await api(`/matrix/${view}`);
++    const d = await api(`/matrix/${view}` + seasonQuery());
+     caption.textContent = (d.editable ? CAPTIONS : READONLY_CAPTIONS)[view];
+     if (!d.users.length) { render(wrap, empty('No one on the roster yet.')); return; }
+     const full = view === 'true';
+diff --git a/snipesbot/web/static/js/tabs/search.js b/snipesbot/web/static/js/tabs/search.js
+index 7cd3244..273cc3d 100644
+--- a/snipesbot/web/static/js/tabs/search.js
++++ b/snipesbot/web/static/js/tabs/search.js
+@@ -2,6 +2,7 @@ import { api, query } from '../api.js';
+ import { createEntryCard } from '../entryCard.js';
+ import { $, $$, el, fromHtml, html } from '../dom.js';
+ import { createPagedList } from '../pagedList.js';
++import { createSeasonSelect, seasonFor } from '../seasons.js';
+ import { loadUsers } from '../users.js';
+ 
+ const KINDS = [['snipe', 'Snipe'], ['snope', 'Snope'], ['likely_snipe', 'Likely snipe'], ['unidentified', 'Unidentified'],
+@@ -27,6 +28,8 @@ export function mount(panel) {
+       <div class="filter-group"><label for="s-q">Caption contains</label><input type="text" id="s-q" placeholder="text in caption…"></div>
+     </div>`);
+ 
++  const picker = createSeasonSelect({ allowAll: true, onChange: () => { shown = seasonFor({ allowAll: true }); fillUsers().then(() => list.reset()); } });
++  let shown = null;                    // the season the last search ran against (null = never searched)
+   const run = el('button', { type: 'button', class: 'btn primary', text: 'Search' });
+   const clear = el('button', { type: 'button', class: 'btn', text: 'Clear filters' });
+   const count = el('span', { class: 'review-mode-label' });
+@@ -34,6 +37,7 @@ export function mount(panel) {
+   const params = () => {
+     const kinds = $$('.kind:checked', form).map((c) => c.value);
+     return {
++      season: seasonFor({ allowAll: true }),
+       kind: kinds.length && kinds.length < KINDS.length ? kinds.join(',') : undefined,
+       sniper: $('#s-sniper', form).value, sniped: $('#s-sniped', form).value, time: $('#s-time', form).value,
+       day: $('#s-day', form).value, notable: $('#s-notable', form).value, manual: $('#s-manual', form).value,
+@@ -44,7 +48,7 @@ export function mount(panel) {
+   const list = createPagedList({
+     emptyText: 'No matches.',
+     storageKey: 'search',
+-    header: [run, clear, count],
++    header: [picker.el, run, clear, count],
+     fetchPage: async (page) => {
+       const data = await api('/entries' + query({ ...params(), ...page }));
+       count.textContent = `${data.total} match${data.total === 1 ? '' : 'es'}`;
+@@ -67,15 +71,23 @@ export function mount(panel) {
+   });
+   panel.append(form, list.el);
+ 
+-  let ready = false;
++  /** The sniper / victim filters list the people of whichever season(s) are being searched. */
++  async function fillUsers() {
++    const users = await loadUsers(false, seasonFor({ allowAll: true }));
++    for (const id of ['#s-sniper', '#s-sniped']) {
++      const select = $(id, form), keep = select.value;
++      select.replaceChildren(el('option', { value: '', text: 'Any' }), ...users.map((u) => el('option', { value: u.id, text: u.display })));
++      select.value = users.some((u) => u.id === keep) ? keep : '';
++    }
++  }
++
+   return {
+     async activate() {
+-      if (ready) return;
+-      ready = true;
+-      const users = await loadUsers();
+-      for (const id of ['#s-sniper', '#s-sniped']) {
+-        $(id, form).append(...users.map((u) => el('option', { value: u.id, text: u.display })));
+-      }
++      const wanted = seasonFor({ allowAll: true });
++      if (shown === wanted) return;                  // nothing changed since the last search
++      shown = wanted;                                // (a season picked on another tab counts as a change)
++      await fillUsers();
++      picker.refresh();
+       list.reset();
+     },
+   };
+diff --git a/snipesbot/web/static/js/tabs/seasons_section.js b/snipesbot/web/static/js/tabs/seasons_section.js
+new file mode 100644
+index 0000000..523c35b
+--- /dev/null
++++ b/snipesbot/web/static/js/tabs/seasons_section.js
+@@ -0,0 +1,94 @@
++// Maintenance > Seasons: the current season, and the form that closes it and starts a fresh one.
++import { api } from '../api.js';
++import { el, fromHtml, html } from '../dom.js';
++
++export function createSeasonsSection({ registerButton, onStarted, showError }) {
++  const root = el('details', { class: 'seasons-section' });
++  const body = el('div');
++  root.append(el('summary', {}, el('strong', { text: 'Seasons' }), ' — start a fresh, all-zero season'), body);
++
++  let card = null;
++  let previewTimer = null;
++  let seq = 0;                                         // ignore a preview that arrives after a newer one
++
++  const name = el('input', { type: 'text', placeholder: '2027-spring', maxlength: '40', 'aria-label': 'New season name' });
++  const start = el('input', { type: 'date', 'aria-label': 'New season start date' });
++  const keepDns = el('input', { type: 'checkbox' });
++  keepDns.checked = true;
++  const skipSync = el('input', { type: 'checkbox' });
++  const planBox = el('div', { class: 'season-plan' });
++  const confirm = el('input', { type: 'text', placeholder: 'type the new name to confirm', autocomplete: 'off', 'aria-label': 'Type the new season name to confirm' });
++  const apply = el('button', { type: 'button', class: 'btn danger', text: 'Start new season' });
++  apply.dataset.label = 'Start new season';
++  registerButton(apply);
++  apply.disabled = true;
++  let plan = { ok: false };
++
++  const refreshApply = () => {
++    apply.disabled = !(plan.ok && confirm.value.trim() === name.value.trim() && name.value.trim());
++  };
++
++  async function runPreview() {
++    const mine = ++seq;
++    if (!name.value.trim() || !start.value) { planBox.replaceChildren(el('div', { class: 'caption', text: 'Choose a name and a start date to see what will happen.' })); plan = { ok: false }; refreshApply(); return; }
++    let data;
++    try {
++      data = await api('/maintenance/seasons/preview', { method: 'POST', body: { name: name.value.trim(), start: start.value, keep_dns: keepDns.checked, skip_sync: skipSync.checked } });
++    } catch (err) { data = { ok: false, errors: [err.message], warnings: [], steps: [] }; }
++    if (mine !== seq) return;
++    plan = data;
++    planBox.replaceChildren(
++      ...data.errors.map((t) => el('div', { class: 'season-error', text: `✗ ${t}` })),
++      ...data.warnings.map((t) => el('div', { class: 'season-warning', text: `⚠ ${t}` })),
++      ...(data.steps.length ? [el('div', { class: 'caption', text: 'Apply will, in order:' }), el('ol', { class: 'season-steps' }, ...data.steps.map((t) => el('li', { text: t })))] : []));
++    refreshApply();
++  }
++  const schedule = () => { clearTimeout(previewTimer); plan = { ok: false }; refreshApply(); previewTimer = setTimeout(runPreview, 250); };
++  [name, start].forEach((i) => i.addEventListener('input', schedule));
++  [keepDns, skipSync].forEach((i) => i.addEventListener('change', schedule));
++  confirm.addEventListener('input', refreshApply);
++
++  apply.addEventListener('click', async () => {
++    apply.disabled = true;
++    try {
++      const { run_id: runId } = await api('/maintenance/seasons/apply', {
++        method: 'POST', body: { name: name.value.trim(), start: start.value, keep_dns: keepDns.checked, skip_sync: skipSync.checked, confirm: confirm.value.trim() } });
++      confirm.value = '';
++      onStarted(runId);
++    } catch (err) { showError(err.message); refreshApply(); }
++  });
++
++  function paintCard() {
++    const review = card.needs_review
++      ? html`<div class="season-warning">⚠ ${card.needs_review} photo(s) still need a decision. Closed seasons can't be edited, so
++          <a href="#review" class="to-review">open the Review Queue</a> first.</div>` : '';
++    const view = fromHtml(html`<div class="season-current">
++      <div><strong>${card.name}</strong> · started ${card.start} · ${card.entries} entries${card.last_sync ? html` · last sync ${new Date(card.last_sync).toLocaleString()}` : ''}</div>
++      <div class="caption">Folder: ${card.folder}</div>${review}</div>`);
++    view.querySelector('.to-review')?.addEventListener('click', (e) => {
++      e.preventDefault();
++      document.querySelector('.tab-btn[data-tab="review"]')?.click();
++    });
++    return view;
++  }
++
++  const form = el('div', { class: 'season-form' },
++    el('div', { class: 'resolve-row' },
++      el('label', { class: 'review-mode-label' }, 'New season name ', name),
++      el('label', { class: 'review-mode-label' }, 'Starts on ', start),
++      el('label', { class: 'review-mode-label' }, keepDns, ' Keep the Do Not Snipe list'),
++      el('label', { class: 'review-mode-label', title: 'Only if a sync is stuck or Slack is unreachable.' }, skipSync, ' Skip the final sync')),
++    planBox,
++    el('div', { class: 'resolve-row' }, confirm, apply),
++    el('div', { class: 'caption', text: 'Nothing is deleted: the old season stays on this server and can be browsed from the Season menus. Its photos are then the only copy once Slack’s retention window passes, so zip its folder and keep a copy elsewhere.' }));
++
++  async function reload() {
++    try { card = await api('/maintenance/seasons/current'); } catch { return; }
++    if (!name.value) name.value = card.suggested_name;
++    if (!start.value) start.value = card.suggested_start;
++    body.replaceChildren(paintCard(), form);
++    runPreview();
++  }
++
++  return { el: root, reload };
++}
+diff --git a/snipesbot/web/static/js/users.js b/snipesbot/web/static/js/users.js
+index 53433f9..c693812 100644
+--- a/snipesbot/web/static/js/users.js
++++ b/snipesbot/web/static/js/users.js
+@@ -1,9 +1,9 @@
+-import { api } from './api.js';
++import { api, query } from './api.js';
+ 
+-let cache = null;
++const caches = new Map();
+ 
+-/** [{id, name, display}] for every user with a cached name. */
+-export async function loadUsers(force = false) {
+-  if (!cache || force) cache = (await api('/users')).users || [];
+-  return cache;
++/** [{id, name, display}] for every user with a cached name (in the chosen season, or '' for the active one). */
++export async function loadUsers(force = false, season = '') {
++  if (!caches.has(season) || force) caches.set(season, (await api('/users' + query({ season }))).users || []);
++  return caches.get(season);
+ }
+diff --git a/snipesbot/web/static/style.css b/snipesbot/web/static/style.css
+index b3b7a2a..890d466 100644
+--- a/snipesbot/web/static/style.css
++++ b/snipesbot/web/static/style.css
+@@ -348,3 +348,17 @@ tr.no-points td { color: #8d8d8d; font-style: italic; }
+ .role-pill { color: #9fc7ff; font-size: 0.8rem; background: #1a2e46; border: 1px solid #2b4a70; border-radius: 12px; padding: 2px 12px; }
+ .role-pill[hidden], #logout[hidden] { display: none; }
+ .matrix-table td.big-number { font-size: 1.1rem; font-weight: 700; color: #ffd54f; }
++
++/* Seasons */
++.badge.season { background: #1f3a4d; color: #8ecbff; }
++.season-picker select { min-width: 150px; }
++.seasons-section summary { cursor: pointer; }
++.seasons-section .season-current { margin: 10px 0; }
++.season-form input[type="text"], .season-form input[type="date"] {
++  background: #111; border: 1px solid #333; color: #eee; border-radius: 5px; padding: 5px 8px; font-size: 0.85rem;
++}
++.season-plan { margin: 10px 0; }
++.season-error { color: #ff8a80; margin: 3px 0; }
++.season-warning { color: #ffb74d; margin: 3px 0; }
++.season-steps { margin: 4px 0 0 18px; padding: 0; color: #bbb; font-size: 0.85rem; line-height: 1.5; }
++.seasons-section { border: 1px solid #333; border-radius: 8px; padding: 12px 14px; margin: 14px 0; background: #161616; }
+diff --git a/snipesbot/web/templates/index.html b/snipesbot/web/templates/index.html
+index 03452c9..0b110f8 100644
+--- a/snipesbot/web/templates/index.html
++++ b/snipesbot/web/templates/index.html
+@@ -11,8 +11,8 @@
+     <h1>🎯 SnipesBot</h1>
+     <div class="meta-row">
+       <div id="meta">loading…</div>
+-      <a class="btn-link" href="/api/season-report.html" target="_blank" rel="noopener">🏁 Recap</a>
+-      <a class="btn-link" href="/api/database.sqlite">⬇ Database</a>
++      <a class="btn-link" id="recap-link" href="/api/season-report.html" target="_blank" rel="noopener">🏁 Recap</a>
++      <a class="btn-link" id="db-link" href="/api/database.sqlite">⬇ Database</a>
+       <span id="role-pill" class="role-pill" hidden></span>
+       <button type="button" id="logout" class="btn" hidden>Log out</button>
+       <button type="button" id="activity" class="activity" hidden title="Open Maintenance">
+diff --git a/tests/frontend/smoke.mjs b/tests/frontend/smoke.mjs
+index db9087e..836eab4 100644
+--- a/tests/frontend/smoke.mjs
++++ b/tests/frontend/smoke.mjs
+@@ -192,6 +192,8 @@ check('human matrix grid is editable', $$('.cell-input[data-s]', cp).length > 0)
+ // ---------------- Maintenance ----------------
+ const m = await tab('maintenance', 900);
+ check('maintenance lists the tasks', $$('.card', m).length === 8, String($$('.card', m).length));
++check('maintenance has a Seasons section whose Start button waits for the typed name',
++  !!$('.seasons-section', m) && $('.seasons-section .btn.danger', m).disabled);
+ const runBtn = (title) => $('button', $$('.card', m).find((c) => c.textContent.includes(title)));
+ const banner = () => $('.run-banner', m);
+ check('nothing is shown as running at first', banner().hidden);
+diff --git a/tests/test_seasons.py b/tests/test_seasons.py
+new file mode 100644
+index 0000000..5c88e03
+--- /dev/null
++++ b/tests/test_seasons.py
+@@ -0,0 +1,358 @@
++"""Seasons: the registry, starting a new season, the hot switch, the start-date guard, browsing old seasons."""
++import json
++from datetime import date
++
++import pytest
++
++from conftest import ALICE, BOB, CAROL, photo_msg
++from snipesbot import seasons
++from snipesbot.env import Env
++from snipesbot.models import Kind
++from snipesbot.seasons import SeasonError
++from snipesbot.services import archiver, entries as svc, seasons as season_service
++from snipesbot.store import Busy, Store
++from snipesbot.web import create_app
++
++H = {"X-Requested-With": "snipesbot"}
++TODAY = date(2026, 12, 17)
++TS_OLD = "1788000000.000100"          # 2026-08-29: inside the fall season
++
++
++@pytest.fixture(autouse=True)
++def fixed_today(monkeypatch):
++    monkeypatch.setattr(season_service, "_today", lambda env: TODAY)
++
++
++def add(env, ts, caption="", user=CAROL, kind=None, victim=ALICE):
++    msg = photo_msg(ts, user, caption)
++    archiver.archive_message(env, msg)
++    entry, _ = svc.record_photo(env, msg)
++    if entry and kind:
++        entry = svc.apply_state(env, entry.id, kind, sniped=[victim] if kind is Kind.SNIPE else ())
++    return entry
++
++
++# ---- the registry ---------------------------------------------------------------------------------------
++
++def test_without_a_registry_there_is_one_season_in_the_original_place(env, cfg):
++    snap = env.snapshot()
++    assert snap.synthetic and [s.name for s in snap.seasons] == ["2026-fall"]
++    assert env.cfg.season_name == "2026-fall" and env.cfg.db_path == cfg.data_dir / "snipesbot.db"
++    assert not (cfg.data_dir / "seasons.json").exists()          # nothing is written until a second season exists
++
++
++@pytest.mark.parametrize("name", ["", "a b", "../x", "x/y", "all", "ALL", "-bad", "x" * 41])
++def test_bad_season_names_are_refused(name):
++    with pytest.raises(SeasonError):
++        seasons.check_name(name)
++
++
++def test_default_and_suggested_names():
++    assert seasons.default_name(date(2026, 8, 15)) == "2026-fall"
++    assert seasons.default_name(date(2027, 1, 20)) == "2027-spring"
++    snap = seasons.Snapshot(seasons=(seasons.Season("2027-spring", date(2027, 1, 20)),), active="2027-spring")
++    assert seasons.suggest_name(snap, date(2027, 2, 1)) == "2027-spring-2"
++
++
++def test_registry_refuses_unsafe_paths_and_broken_files(tmp_path, cfg):
++    reg = seasons.Registry(tmp_path)
++    reg.path.write_text(json.dumps({"active": "a", "seasons": [{"name": "a", "start": "2026-08-15", "path": "../elsewhere"}]}))
++    with pytest.raises(SeasonError):
++        reg.snapshot(cfg)
++    reg.path.write_text("{ not json")
++    with pytest.raises(SeasonError):
++        reg.snapshot(cfg)
++    reg.path.write_text(json.dumps({"active": "ghost", "seasons": [{"name": "a", "start": "2026-08-15"}]}))
++    with pytest.raises(SeasonError):
++        reg.snapshot(cfg)
++
++
++# ---- preview / validation -----------------------------------------------------------------------------------
++
++def test_preview_explains_the_steps_and_flags_problems(env):
++    add(env, TS_OLD, "who is this")                                   # still needs review
++    plan = season_service.preview(env, "2027-spring", "2027-01-20")
++    assert plan["ok"] and len(plan["steps"]) >= 6
++    assert any("still need a decision" in w for w in plan["warnings"])
++    assert any("Do Not Snipe" in s for s in plan["steps"])
++    assert not season_service.preview(env, "2026-fall", "2027-01-20")["ok"]            # name taken
++    assert not season_service.preview(env, "x", "2026-08-15")["ok"]                    # not after the current start
++    assert not season_service.preview(env, "x", "soon")["ok"]
++
++
++# ---- starting a season ---------------------------------------------------------------------------------------
++
++def test_apply_closes_the_old_season_and_starts_a_clean_one(env, cfg, slack, no_download):
++    add(env, TS_OLD, f"<@{ALICE}> snipe", kind=Kind.SNIPE)
++    env.store.names.set(ALICE, "Alice")
++    env.store.dns.add(BOB)
++    env.store.scoring.set_adjustment(ALICE, 2)
++    env.store.settings.set("dm_review_enabled", True)
++
++    lines = []
++    result = season_service.apply(env, "2027-spring", "2027-01-20", progress=lines.append)
++
++    assert result["closed"] == "2026-fall" and result["active"] == "2027-spring"
++    assert result["end"] == "2026-12-17"                                  # today: the new season hasn't started
++    # the live Env switched
++    assert env.cfg.season_name == "2027-spring" and env.cfg.season_start == date(2027, 1, 20)
++    assert env.cfg.db_path == cfg.data_dir / "seasons" / "2027-spring" / "snipesbot.db"
++    # all-zero, with names and Do Not Snipe carried over
++    assert env.store.entries.count() == 0 and env.store.scoring.adjustments() == {}
++    assert env.store.archive.count() == 0
++    assert env.store.names.get(ALICE) == "Alice" and env.store.dns.list() == [BOB]
++    assert env.store.settings.get("dm_review_enabled") is True
++    # nothing was lost: the old season is where it was, with its recap saved next to it
++    old = Store.open(cfg, readonly=True)
++    assert old.entries.count() == 1 and old.scoring.adjustments() == {ALICE: 2}
++    assert (cfg.data_dir / "reports" / "season_report.html").read_text().startswith("<!doctype html>")
++    assert (cfg.data_dir / "reports" / "snipes_log.xlsx").stat().st_size > 0
++    # the registry records both
++    snap = seasons.Registry(cfg.data_dir).snapshot(cfg)
++    assert snap.active == "2027-spring" and snap.revision == 1
++    assert snap.get("2026-fall").closed and snap.get("2026-fall").path == "" and snap.get("2026-fall").end == date(2026, 12, 17)
++    assert any("final sync" in line for line in lines)
++
++
++def test_the_new_dns_list_can_start_empty(env):
++    env.store.dns.add(BOB)
++    season_service.apply(env, "2027-spring", "2027-01-20", keep_dns=False, progress=lambda _l: None)
++    assert env.store.dns.list() == []
++
++
++def test_a_closed_season_is_read_only(env, cfg):
++    add(env, TS_OLD, f"<@{ALICE}> snipe", kind=Kind.SNIPE)
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    old = env.season_view("2026-fall")
++    assert old.read_only and old.store.entries.count() == 1
++    with pytest.raises(Exception):
++        old.store.dns.add(BOB)
++    with pytest.raises(Exception):
++        old.store.entries.update(old.store.entries.all_active()[0].id, caption="edited")
++    assert env.season_view("2027-spring") is env
++    with pytest.raises(KeyError):
++        env.season_view("nope")
++
++
++def test_a_failed_final_sync_changes_nothing(env, cfg, slack):
++    add(env, TS_OLD, "x")
++    slack.fail.add("conversations_history")
++    with pytest.raises(Exception):
++        season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    assert env.cfg.season_name == "2026-fall" and not (cfg.data_dir / "seasons.json").exists()
++    assert not (cfg.data_dir / "seasons").exists()
++
++
++def test_two_seasons_cannot_start_at_once(env, cfg):
++    other = Store.open(cfg)
++    other.locks.acquire(season_service.LOCK_NAME, 60)
++    with pytest.raises(Busy):
++        season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++
++
++def test_a_leftover_folder_from_a_failed_attempt_is_moved_aside_not_reused(env, cfg):
++    stale = cfg.data_dir / "seasons" / "2027-spring"
++    stale.mkdir(parents=True)
++    (stale / "marker.txt").write_text("old attempt")
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    assert not (stale / "marker.txt").exists()
++    assert any(p.name.startswith("2027-spring.unused-") for p in (cfg.data_dir / "seasons").iterdir())
++
++
++# ---- the hot switch: the bot and the webapp are separate processes -----------------------------------------------
++
++def test_another_process_follows_the_switch_without_a_restart(env, cfg, slack):
++    bot = Env.create(cfg, slack=slack)                      # "the bot": its own Env over the same data dir
++    assert bot.cfg.season_name == "2026-fall"
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)       # "the webapp"
++    bot._last_check = 0                                     # the throttle (2 s) is not what is being tested
++    assert bot.refresh_season() is True
++    assert bot.cfg.season_name == "2027-spring" and bot.store.db.path == env.store.db.path
++    assert bot.refresh_season(force=True) is False          # already there
++
++
++def test_an_unreadable_registry_is_ignored_by_a_running_process(env, cfg):
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    (cfg.data_dir / "seasons.json").write_text("{ broken")
++    env._last_check = 0
++    assert env.refresh_season() is False and env.cfg.season_name == "2027-spring"
++
++
++# ---- start-date protection ---------------------------------------------------------------------------------------
++
++def test_photos_outside_the_season_window_are_ignored(env, no_download):
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    before = photo_msg(TS_OLD, CAROL, f"<@{ALICE}> snipe")                          # last season's photo, still in Slack
++    assert env.cfg.season_accepts(TS_OLD) is False
++    archiver.archive_message(env, before)
++    assert svc.record_photo(env, before) == (None, False)
++    assert env.store.entries.count() == 0
++    during = photo_msg("1801000000.000100", CAROL, f"<@{ALICE}> snipe")
++    assert env.cfg.season_accepts("1801000000.000100") is True
++    assert svc.record_photo(env, during)[1] is True
++
++
++def test_a_closed_seasons_end_date_is_enforced_too(cfg):
++    closed = cfg.with_(season_end=date(2026, 9, 1))
++    assert closed.season_accepts(TS_OLD) is True                 # 2026-08-29
++    assert closed.season_accepts("1789000000.000100") is False   # mid-September
++
++
++def test_sync_only_imports_what_belongs_to_the_new_season(env, slack, no_download):
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    slack.history = [photo_msg(TS_OLD, CAROL, f"<@{ALICE}> snipe"), photo_msg("1801000000.000100", CAROL, f"<@{BOB}> snipe")]
++    from snipesbot.services import sync as sync_service
++    sync_service.run_sync(env, since=0.0, progress=lambda _l: None)
++    assert [e.message_ts for e in env.store.entries.all_active()] == ["1801000000.000100"]
++
++
++def test_a_start_date_that_has_arrived_gets_a_first_sync(env, slack, no_download):
++    slack.history = [photo_msg("1789500000.000100", CAROL, f"<@{ALICE}> snipe")]            # 2026-09-15
++    lines = []
++    season_service.apply(env, "2026-09-10", "2026-09-10", progress=lines.append)
++    assert env.store.entries.count() == 1 and any("first sync" in line for line in lines)
++    assert env.season_view("2026-fall").cfg.season_end == date(2026, 9, 9)                  # never overlaps the new season
++
++
++# ---- the web API ---------------------------------------------------------------------------------------------------
++
++@pytest.fixture
++def client(env, no_download):
++    app = create_app(env)
++    app.testing = True
++    return app.test_client()
++
++
++def wait_done(client, run_id, timeout=5):
++    import time
++    end = time.time() + timeout
++    while time.time() < end:
++        s = client.get(f"/api/maintenance/runs/{run_id}").get_json()
++        if s["done"]:
++            return s
++        time.sleep(0.05)
++    raise AssertionError("job did not finish")
++
++
++def test_the_season_list_and_current_card(env, client):
++    d = client.get("/api/seasons").get_json()
++    assert d["active"] == "2026-fall" and [s["name"] for s in d["seasons"]] == ["2026-fall"]
++    card = client.get("/api/maintenance/seasons/current").get_json()
++    assert card["name"] == "2026-fall" and card["suggested_name"] and card["entries"] == 0
++
++
++def test_applying_needs_the_typed_name_and_runs_as_a_job(env, client, cfg):
++    body = {"name": "2027-spring", "start": "2027-01-20", "keep_dns": True}
++    plan = client.post("/api/maintenance/seasons/preview", json=body, headers=H).get_json()
++    assert plan["ok"]
++    r = client.post("/api/maintenance/seasons/apply", json=body, headers=H)
++    assert r.status_code == 400 and "confirm" in r.get_json()["error"]
++    assert client.post("/api/maintenance/seasons/apply", json={**body, "confirm": "nope"}, headers=H).status_code == 400
++    r = client.post("/api/maintenance/seasons/apply", json={**body, "confirm": "2027-spring"}, headers=H)
++    done = wait_done(client, r.get_json()["run_id"])
++    assert done["ok"] and "2027-spring is live" in done["output"]
++    assert client.get("/api/status").get_json()["season"] == "2027-spring"
++    assert [s["name"] for s in client.get("/api/seasons").get_json()["seasons"]] == ["2027-spring", "2026-fall"]
++    assert "new_season" not in client.get("/api/maintenance/tasks").get_json()          # it has its own UI
++
++
++def test_bad_season_input_is_a_400_not_a_job(client):
++    r = client.post("/api/maintenance/seasons/apply", json={"name": "all", "start": "2027-01-20", "confirm": "all"}, headers=H)
++    assert r.status_code == 400
++
++
++def test_only_admins_start_seasons_but_every_role_can_browse_them(env, no_download):
++    env.cfg = env.cfg.with_(webapp_viewer_password="v", webapp_reviewer_password="r", webapp_admin_password="a")
++    c = create_app(env).test_client()
++    c.post("/api/login", json={"password": "r"}, headers=H)
++    assert c.get("/api/seasons").status_code == 200
++    assert c.post("/api/maintenance/seasons/preview", json={}, headers=H).status_code == 403
++    v = create_app(env).test_client()
++    v.post("/api/login", json={"password": "v"}, headers=H)
++    assert v.get("/api/seasons").status_code == 200 and v.get("/api/entries?season=2026-fall").status_code == 200
++
++
++def _two_seasons(env):
++    add(env, TS_OLD, f"<@{ALICE}> snipe", kind=Kind.SNIPE)
++    env.store.names.set_many({ALICE: "Alice", CAROL: "Carol", BOB: "Bob"})
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    add(env, "1801000000.000100", f"<@{BOB}> snipe", user=ALICE, kind=Kind.SNIPE, victim=BOB)
++
++
++def test_browsing_a_closed_season_from_the_ui(env, client):
++    _two_seasons(env)
++    now = client.get("/api/entries").get_json()
++    old = client.get("/api/entries?season=2026-fall").get_json()
++    assert now["total"] == 1 and old["total"] == 1
++    e = old["entries"][0]
++    assert e["season"] == "2026-fall" and e["photo_url"].endswith("?season=2026-fall") and now["entries"][0]["season"] is None
++    assert client.get(e["photo_url"]).status_code == 200                      # served from the old season's own folder
++    assert client.get(f"/api/entries/{e['id']}/context?season=2026-fall").status_code == 200
++    assert client.get(f"/api/entries/{e['id']}").status_code == 404           # it isn't in the current season
++    lb = client.get("/api/analysis?season=2026-fall").get_json()["leaderboard"]
++    assert {r["user"] for r in lb} == {"Alice", "Carol"}
++    assert client.get("/api/analysis").get_json()["leaderboard"][0]["user"] == "Alice"
++    m = client.get("/api/matrix/true?season=2026-fall").get_json()
++    assert m["editable"] is False and client.get("/api/graph/true?season=2026-fall").status_code == 200
++    assert client.get("/api/season-report.html?season=2026-fall").status_code == 200
++    assert client.get("/api/database.sqlite?season=2026-fall").status_code == 200
++
++
++def test_closed_seasons_cannot_be_changed_through_the_api(env, client):
++    _two_seasons(env)
++    old_id = client.get("/api/entries?season=2026-fall").get_json()["entries"][0]["id"]
++    assert client.post(f"/api/entries/{old_id}/kind?season=2026-fall", json={"kind": "snope"}, headers=H).status_code == 400
++    assert client.post("/api/dns?season=2026-fall", json={"user_id": BOB}, headers=H).status_code == 400
++    assert client.get("/api/entries?season=ghost").status_code == 404
++    assert client.get("/api/matrix/true?season=all").status_code == 400          # 'all' is a Search-only choice
++
++
++def test_search_across_all_seasons(env, client):
++    _two_seasons(env)
++    d = client.get("/api/entries?season=all").get_json()
++    assert d["total"] == 2
++    assert [e["season"] for e in d["entries"]] == [None, "2026-fall"]            # newest first, each labelled by season
++    assert d["entries"][1]["photo_url"].endswith("?season=2026-fall")
++    assert client.get("/api/entries?season=all&order=asc").get_json()["entries"][0]["season"] == "2026-fall"
++    assert client.get("/api/entries?season=all&sniper=" + CAROL).get_json()["total"] == 1
++    assert client.get("/api/entries?season=all&limit=1&offset=1").get_json()["entries"][0]["season"] == "2026-fall"
++    users = client.get("/api/users?season=all").get_json()["users"]
++    assert {u["display"] for u in users} >= {"Alice", "Bob", "Carol"}
++
++
++def test_the_webapp_follows_a_season_started_elsewhere(env, cfg, slack, client, monkeypatch):
++    bot = Env.create(cfg, slack=slack)
++    season_service.apply(bot, "2027-spring", "2027-01-20", progress=lambda _l: None)       # started from the CLI/bot side
++    env._last_check = 0
++    assert client.get("/api/status").get_json()["season"] == "2027-spring"
++
++
++# ---- a slow or stuck reaction check must never hold up closing a season ------------------------------------------------
++
++def test_closing_a_season_never_runs_the_slow_reaction_pass(env, monkeypatch):
++    from snipesbot.services import sync as sync_service
++    def boom(*_a, **_k):
++        raise AssertionError("the reaction re-check ran")
++    monkeypatch.setattr(sync_service, "_recount", boom)
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)       # would raise if it ran
++    assert env.cfg.season_name == "2027-spring"
++
++
++def test_the_final_sync_can_be_skipped_when_sync_is_stuck(env, cfg):
++    stuck = Store.open(cfg)
++    stuck.locks.acquire("sync", 3600)                         # a sync that never finishes holds this lock
++    with pytest.raises(Busy):
++        season_service.apply(env, "2027-spring", "2027-01-20", progress=lambda _l: None)
++    lines = []
++    season_service.apply(env, "2027-spring", "2027-01-20", progress=lines.append, skip_sync=True)
++    assert env.cfg.season_name == "2027-spring" and any("skipping the final sync" in l for l in lines)
++
++
++def test_recount_reports_progress_so_it_never_looks_hung(env):
++    from snipesbot.services import sync as sync_service
++    lines = []
++    sync_service.run_sync(env, progress=lines.append)
++    assert any(l.startswith("[recount] checking") for l in lines) and any(l.startswith("[recount] done") for l in lines)
++    quick = []
++    sync_service.run_sync(env, quick=True, progress=quick.append)
++    assert any("quick pass" in l for l in quick) and not any(l.startswith("[recount]") for l in quick)
